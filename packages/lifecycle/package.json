@@ -1,0 +1,34 @@
+{
+  "name": "@llvkagami/lifecycle",
+  "version": "0.0.0",
+  "description": "Disposable lifecycle primitives.",
+  "license": "MIT",
+  "author": "Kk Shinkai <i@shinkai.moe>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kkshinkai/llvkagami.git",
+    "directory": "packages/lifecycle"
+  },
+  "bugs": "https://github.com/kkshinkai/llvkagami/issues",
+  "homepage": "https://github.com/kkshinkai/llvkagami/tree/main/packages/lifecycle#readme",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "prepack": "pnpm build"
+  }
+}
