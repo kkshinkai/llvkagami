@@ -14,6 +14,7 @@ Everything in this repository—source code, comments, JSDoc, documentation, tes
 
 - The repository is licensed under the MIT License (`LICENSE` at root).
 - Do not add per-file copyright or license headers to source files.
+- State the license and any upstream copyright/origin attribution in each package's `README.md` under `## License`.
 
 ## Code and API style
 
@@ -31,7 +32,7 @@ Follow Visual Studio Code and Java conventions:
 ## Documentation
 
 - Put thorough API explanations, ownership rules, edge-case caveats, and concrete `@example` blocks directly in source JSDoc comments so they are emitted into `.d.ts` files.
-- Keep `README.md` files concise.
+- Keep `README.md` files concise, and always use `npm` (e.g. `npm install`) for install examples in public package documentation rather than assuming readers use `pnpm`.
 
 ## Verification
 
