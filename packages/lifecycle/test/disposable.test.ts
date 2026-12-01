@@ -5,6 +5,7 @@ import {
   DisposableStore,
   dispose,
   disposeIfDisposable,
+  disposeOnReturn,
   isDisposable,
   toDisposable,
 } from '../src/index.js';
@@ -14,7 +15,7 @@ describe('isDisposable', () => {
   it('returns true only for objects with a zero-argument dispose method', () => {
     expect(isDisposable({ dispose() {} })).toBe(true);
     expect(isDisposable(AbstractDisposable.None)).toBe(true);
-    expect(isDisposable(DisposableStore.create())).toBe(true);
+    expect(isDisposable(new DisposableStore())).toBe(true);
 
     expect(isDisposable(null)).toBe(false);
     expect(isDisposable(undefined)).toBe(false);
@@ -149,7 +150,7 @@ describe('combinedDisposable', () => {
 
 describe('DisposableStore', () => {
   it('tracks disposal state and disposes registered items once', () => {
-    const store = DisposableStore.create();
+    const store = new DisposableStore();
     const a = vi.fn();
     const b = vi.fn();
     const item = toDisposable(a);
@@ -170,7 +171,7 @@ describe('DisposableStore', () => {
   });
 
   it('allows reuse after clear even when an item throws', () => {
-    const store = DisposableStore.create();
+    const store = new DisposableStore();
     const error = new Error('clear failed');
     const afterError = vi.fn();
 
@@ -193,7 +194,7 @@ describe('DisposableStore', () => {
   });
 
   it('throws on self-registration and self-deletion', () => {
-    const store = DisposableStore.create();
+    const store = new DisposableStore();
 
     expect(() => store.add(store)).toThrow(/Cannot register a disposable on itself/);
     expect(() => store.delete(store)).toThrow(/Cannot dispose a disposable on itself/);
@@ -202,7 +203,7 @@ describe('DisposableStore', () => {
   it('warns and does not dispose items added after disposal unless warnings are disabled', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
-      const store = DisposableStore.create();
+      const store = new DisposableStore();
       store.dispose();
 
       const leaked = vi.fn();
@@ -221,7 +222,7 @@ describe('DisposableStore', () => {
   });
 
   it('deletes and disposes via delete, and removes without disposing via deleteAndLeak', () => {
-    const store = DisposableStore.create();
+    const store = new DisposableStore();
     const deletedFn = vi.fn();
     const leakedFn = vi.fn();
     const externalFn = vi.fn();
@@ -245,20 +246,44 @@ describe('DisposableStore', () => {
   });
 });
 
+describe('disposeOnReturn', () => {
+  it('returns the callback result and disposes all registered items', () => {
+    const cleanup = vi.fn();
+
+    const result = disposeOnReturn((store) => {
+      store.add(toDisposable(cleanup));
+      return 42;
+    });
+
+    expect(result).toBe(42);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+  });
+
+  it('disposes registered items even when the callback throws', () => {
+    const cleanup = vi.fn();
+    const error = new Error('failed inside scope');
+
+    expect(() =>
+      disposeOnReturn((store) => {
+        store.add(toDisposable(cleanup));
+        throw error;
+      })
+    ).toThrow(error);
+
+    expect(cleanup).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('AbstractDisposable', () => {
   it('provides a frozen no-op None disposable', () => {
     expect(Object.isFrozen(AbstractDisposable.None)).toBe(true);
     expect(() => AbstractDisposable.None.dispose()).not.toThrow();
   });
 
-  it('supports subclassing with hidden constructors and disposes registered resources', () => {
+  it('supports subclassing and disposes registered resources', () => {
     class Service extends AbstractDisposable {
-      private constructor() {
+      public constructor() {
         super();
-      }
-
-      public static create(): Service {
-        return new Service();
       }
 
       public register<T extends IDisposable>(disposable: T): T {
@@ -266,7 +291,7 @@ describe('AbstractDisposable', () => {
       }
     }
 
-    const service = Service.create();
+    const service = new Service();
     const cleanup = vi.fn();
 
     service.register(toDisposable(cleanup));
