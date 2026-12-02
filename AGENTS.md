@@ -15,7 +15,7 @@ Everything in this repository—source code, comments, JSDoc, documentation, tes
 
 - The repository is licensed under the MIT License (`LICENSE` at root).
 - Do not add per-file copyright or license headers to source files.
-- State the license and any upstream copyright/origin attribution in each package's `README.md` under `## License`.
+- State the license and any upstream copyright/origin attribution in each package's `README.md` under `## License`, and mirror derived package attributions under `## License` in the root `README.md`.
 
 ## Code and API style
 
