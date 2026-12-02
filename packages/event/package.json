@@ -1,6 +1,6 @@
 {
   "name": "@llvkagami/event",
-  "version": "0.0.0",
+  "version": "0.0.0-alpha.1",
   "description": "Synchronous typed event emitter and combinators.",
   "license": "MIT",
   "author": "Kk Shinkai <i@shinkai.moe>",

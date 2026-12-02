@@ -7,6 +7,7 @@ Everything in this repository—source code, comments, JSDoc, documentation, tes
 ## Repository layout
 
 - Package manager: `pnpm` workspace with TypeScript packages under `packages/*`, scoped as `@llvkagami/*`.
+- Initial package versions start at `0.0.0-alpha.1` (`0.0.0-alpha.N` prerelease series).
 - Pure ESM packages built directly with `tsc` (`tsconfig.build.json`) and tested with `vitest`.
 - Future Rust packages may live alongside TypeScript packages; keep root tooling clean and language-agnostic.
 
