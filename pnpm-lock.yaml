@@ -15,6 +15,12 @@ importers:
         specifier: 5.1.2
         version: 5.1.2(vite@8.4.0)
 
+  packages/event:
+    dependencies:
+      '@llvkagami/lifecycle':
+        specifier: workspace:*
+        version: link:../lifecycle
+
   packages/lifecycle: {}
 
 packages:
