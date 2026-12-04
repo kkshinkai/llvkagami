@@ -21,6 +21,15 @@ importers:
         specifier: workspace:*
         version: link:../lifecycle
 
+  packages/incremental-value:
+    dependencies:
+      '@llvkagami/event':
+        specifier: workspace:*
+        version: link:../event
+      '@llvkagami/lifecycle':
+        specifier: workspace:*
+        version: link:../lifecycle
+
   packages/lifecycle: {}
 
 packages:
