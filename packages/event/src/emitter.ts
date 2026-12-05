@@ -149,13 +149,13 @@ export interface EmitterOptions<T = any> {
   onDidAddListener?: (emitter: Emitter<T>) => void;
 
   /**
-   * Invoked synchronously *before* a listener subscription is removed.
+   * Invoked synchronously *before* a listener subscription is removed (`hasListeners()` is still `true`).
    */
   onWillRemoveListener?: (emitter: Emitter<T>) => void;
 
   /**
-   * Invoked synchronously *after* the final active listener unsubscribes, and also when
-   * {@link Emitter.dispose} is called.
+   * Invoked synchronously *after* the final active listener unsubscribes (`hasListeners()` is now
+   * `false`), and also when {@link Emitter.dispose} is called.
    *
    * Caveat: Because `dispose()` invokes this hook unconditionally even if no listener was ever added
    * (or after the last listener already unsubscribed), hook implementations must be idempotent
@@ -298,8 +298,8 @@ export class Emitter<T> implements IDisposable {
 
     if (this._size === 1) {
       this._listeners = undefined;
-      this._options?.onDidRemoveLastListener?.(this);
       this._size = 0;
+      this._options?.onDidRemoveLastListener?.(this);
       return;
     }
 

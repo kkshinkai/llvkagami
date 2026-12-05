@@ -1,6 +1,11 @@
 import { DisposableStore, type IDisposable } from '@llvkagami/lifecycle';
 import { describe, expect, it, vi } from 'vitest';
-import { createEventDeliveryQueue, Emitter } from '../src/index.js';
+import {
+  createEventDeliveryQueue,
+  Emitter,
+  MicrotaskEmitter,
+  PauseableEmitter,
+} from '../src/index.js';
 
 describe('Emitter', () => {
   it('delivers events in registration order for single and multiple listeners', () => {
@@ -187,8 +192,8 @@ describe('Emitter', () => {
       onWillAddFirstListener: (e) => log.push(`willAddFirst:${e.hasListeners()}`),
       onDidAddFirstListener: (e) => log.push(`didAddFirst:${e.hasListeners()}`),
       onDidAddListener: () => log.push('didAdd'),
-      onWillRemoveListener: () => log.push('willRemove'),
-      onDidRemoveLastListener: () => log.push('didRemoveLast'),
+      onWillRemoveListener: (e) => log.push(`willRemove:${e.hasListeners()}`),
+      onDidRemoveLastListener: (e) => log.push(`didRemoveLast:${e.hasListeners()}`),
     });
 
     const s1 = emitter.event((n) => {
@@ -208,9 +213,9 @@ describe('Emitter', () => {
       'didAddFirst:true',
       'didAdd',
       'didAdd',
-      'willRemove',
-      'willRemove',
-      'didRemoveLast',
+      'willRemove:true',
+      'willRemove:true',
+      'didRemoveLast:false',
     ]);
 
     // Re-subscribe and dispose mid-fire
@@ -229,5 +234,63 @@ describe('Emitter', () => {
     emitter.fire(2);
     inert.dispose();
     expect(log).not.toContain('after-dispose');
+  });
+
+  it('clears hasListeners() before onDidRemoveLastListener and preserves reentrant subscriptions', async () => {
+    let reentrantSub: IDisposable | undefined;
+    let shouldResubscribe = true;
+    const received: number[] = [];
+    const hookStates: boolean[] = [];
+
+    const emitter = new Emitter<number>({
+      onDidRemoveLastListener: (e) => {
+        hookStates.push(e.hasListeners());
+        if (shouldResubscribe) {
+          shouldResubscribe = false;
+          reentrantSub = e.event((n) => received.push(n));
+        }
+      },
+    });
+
+    const initialSub = emitter.event((n) => received.push(n * 10));
+    initialSub.dispose();
+
+    expect(hookStates).toEqual([false]);
+    expect(emitter.hasListeners()).toBe(true);
+
+    emitter.fire(5);
+    expect(received).toEqual([5]);
+
+    reentrantSub?.dispose();
+    expect(hookStates).toEqual([false, false]);
+    expect(emitter.hasListeners()).toBe(false);
+
+    // Subclasses relying on _size / hasListeners() must also see false inside onDidRemoveLastListener
+    const pauseable = new PauseableEmitter<number>({
+      onDidRemoveLastListener: (e) => {
+        expect(e.hasListeners()).toBe(false);
+        pauseable.pause();
+        pauseable.fire(42);
+        pauseable.resume();
+      },
+    });
+    const pSub = pauseable.event(() => {});
+    pSub.dispose();
+    const afterPauseable: number[] = [];
+    pauseable.event((n) => afterPauseable.push(n));
+    expect(afterPauseable).toEqual([]);
+
+    const microtaskReceived: number[] = [];
+    const microtask = new MicrotaskEmitter<number>({
+      onDidRemoveLastListener: (e) => {
+        expect(e.hasListeners()).toBe(false);
+        e.fire(99);
+      },
+    });
+    const mSub = microtask.event((n) => microtaskReceived.push(n));
+    mSub.dispose();
+    microtask.event((n) => microtaskReceived.push(n));
+    await Promise.resolve();
+    expect(microtaskReceived).toEqual([]);
   });
 });
