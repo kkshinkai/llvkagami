@@ -2,31 +2,34 @@ import { Emitter } from '@llvkagami/event';
 import { DisposableStore, toDisposable } from '@llvkagami/lifecycle';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  Autorun,
   ComputedValue,
   EventScheduler,
+  IncrementalContext,
   Reaction,
   RESET_VALUE,
-  Transaction,
   WritableValue,
   type IScheduler,
 } from '../src/index.js';
-import { advanceGlobalEpoch } from '../src/transaction.js';
 
-describe('Reaction.autorun (E1, E4, E5)', () => {
+describe('Autorun (E1, E4, E5)', () => {
   it('[E1] runs immediately, re-runs on changes, and stops when disposed', () => {
-    const a = new WritableValue(234);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 234);
 
     let val = 0;
-    const sub = Reaction.autorun((reader) => {
+    const sub = new Autorun(context, (reader) => {
       val = a.read(reader);
     });
 
+    expect(sub.getContext()).toBe(context);
     expect(val).toBe(234);
 
     a.set(939);
     expect(val).toBe(939);
 
     sub.dispose();
+    expect(sub.isDisposed()).toBe(true);
 
     a.set(2342);
     expect(val).toBe(939);
@@ -34,12 +37,13 @@ describe('Reaction.autorun (E1, E4, E5)', () => {
   });
 
   it('[E1] detaches from its parents when disposed', () => {
-    const a = new WritableValue(1);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1);
     const fn = vi.fn((reader) => {
       a.read(reader);
     });
 
-    const sub = Reaction.autorun(fn);
+    const sub = new Autorun(context, fn);
     expect(a._children.isEmpty()).toBe(false);
 
     a.set(8);
@@ -54,12 +58,13 @@ describe('Reaction.autorun (E1, E4, E5)', () => {
   });
 
   it('[E4] does not re-run when a parent or computed parent produces an equal value', () => {
-    const a = new WritableValue(1.2);
-    const floored = new ComputedValue((reader) => Math.floor(a.read(reader)));
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1.2);
+    const floored = new ComputedValue(context, (reader) => Math.floor(a.read(reader)));
     const effect = vi.fn((reader) => {
       floored.read(reader);
     });
-    const sub = Reaction.autorun(effect);
+    const sub = new Autorun(context, effect);
 
     expect(effect).toHaveBeenCalledTimes(1);
 
@@ -74,17 +79,22 @@ describe('Reaction.autorun (E1, E4, E5)', () => {
     sub.dispose();
   });
 
-  it('[E5] passes lastReactedEpoch, enabling incremental reactions', () => {
-    const a = new WritableValue<number, number>(1, {
+  it('[E5] reads incremental diffs via value.readDiff(reader) without exposing raw epochs', () => {
+    const context = new IncrementalContext();
+    const a = new WritableValue<number, number>(context, 1, {
       historyLength: 5,
       computeDiff: (prev, next) => next - prev,
     });
 
     const collected: Array<number[] | RESET_VALUE> = [];
-    const sub = Reaction.autorun((reader, lastReactedEpoch) => {
-      collected.push(a.readDiffSince(reader, lastReactedEpoch));
+    const argCounts: number[] = [];
+    const sub = new Autorun(context, function onCountDiff(reader) {
+      argCounts.push(arguments.length);
+      collected.push(a.readDiff(reader));
     });
 
+    expect(sub.getName()).toBe('onCountDiff');
+    expect(argCounts).toEqual([1]);
     expect(collected).toEqual([RESET_VALUE]);
 
     a.set(3);
@@ -99,12 +109,14 @@ describe('Reaction.autorun (E1, E4, E5)', () => {
 
 describe('Reaction start/stop controller (E2, E3, E9)', () => {
   it('[E2] starts, stops, and only re-runs on start() if a parent changed or force is true', () => {
-    const a = new WritableValue(1);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1);
     const fn = vi.fn((reader) => {
       a.read(reader);
     });
 
-    const r = new Reaction(fn);
+    const r = new Reaction(context, fn);
+    expect(r.getContext()).toBe(context);
     expect(r.isActivelyListening()).toBe(false);
 
     r.start();
@@ -130,18 +142,19 @@ describe('Reaction start/stop controller (E2, E3, E9)', () => {
   });
 
   it('[E3] runs once per transaction even when several parents changed', () => {
-    const atomA = new WritableValue(1);
-    const atomB = new WritableValue(1);
+    const context = new IncrementalContext();
+    const atomA = new WritableValue(context, 1);
+    const atomB = new WritableValue(context, 1);
     const fn = vi.fn((reader) => {
       atomA.read(reader);
       atomB.read(reader);
     });
 
-    const r = new Reaction(fn);
+    const r = new Reaction(context, fn);
     r.start();
     expect(fn).toHaveBeenCalledTimes(1);
 
-    const tx = new Transaction();
+    const tx = context.beginTransaction();
     try {
       atomA.set(2);
       atomB.set(2);
@@ -155,11 +168,12 @@ describe('Reaction start/stop controller (E2, E3, E9)', () => {
   });
 
   it('[E9] _maybeScheduleEffect is a no-op when stopped or when parents have not changed', () => {
-    const a = new WritableValue(1);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1);
     const fn = vi.fn((reader) => {
       a.read(reader);
     });
-    const r = new Reaction(fn);
+    const r = new Reaction(context, fn);
 
     r._maybeScheduleEffect();
     expect(fn).not.toHaveBeenCalled();
@@ -167,17 +181,18 @@ describe('Reaction start/stop controller (E2, E3, E9)', () => {
     r.start();
     expect(fn).toHaveBeenCalledTimes(1);
 
-    advanceGlobalEpoch();
+    context._advanceEpoch();
     r._maybeScheduleEffect();
     expect(fn).toHaveBeenCalledTimes(1);
     r.dispose();
   });
 
   it('[E2] start() inside a reaction phase runs the reaction if a computed parent changed while stopped', () => {
-    const a = new WritableValue(1, { name: 'a' });
-    const c = new ComputedValue((reader) => a.read(reader) * 2, { name: 'c' });
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1, { name: 'a' });
+    const c = new ComputedValue(context, (reader) => a.read(reader) * 2, { name: 'c' });
     const seen: number[] = [];
-    const r = new Reaction((reader) => {
+    const r = new Reaction(context, (reader) => {
       seen.push(c.read(reader));
     });
 
@@ -187,8 +202,8 @@ describe('Reaction start/stop controller (E2, E3, E9)', () => {
 
     a.set(5);
 
-    const trigger = new WritableValue(0, { name: 'trigger' });
-    const outer = Reaction.autorun((reader) => {
+    const trigger = new WritableValue(context, 0, { name: 'trigger' });
+    const outer = new Autorun(context, (reader) => {
       if (trigger.read(reader) === 1) {
         r.start();
       }
@@ -203,9 +218,10 @@ describe('Reaction start/stop controller (E2, E3, E9)', () => {
   });
 
   it('[E2][E9] a reaction that captured no parents does not re-run on start() after unrelated changes', () => {
-    const unrelated = new WritableValue(0);
+    const context = new IncrementalContext();
+    const unrelated = new WritableValue(context, 0);
     const fn = vi.fn();
-    const r = new Reaction(fn);
+    const r = new Reaction(context, fn);
 
     r.start();
     expect(fn).toHaveBeenCalledTimes(1);
@@ -223,18 +239,21 @@ describe('Reaction start/stop controller (E2, E3, E9)', () => {
 
 describe('custom IScheduler, EventScheduler, and attach/detach (E6, E7, E8)', () => {
   it('[E6][E7] EventScheduler decouples scheduling from execution via @llvkagami/event and skips detached runs', () => {
-    const a = new WritableValue(1);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1);
     const tick = new Emitter<void>();
     const scheduler = new EventScheduler(tick.event);
     let runs = 0;
 
-    const r = Reaction.autorun(
+    const r = new Reaction(
+      context,
       (reader) => {
         a.read(reader);
         runs++;
       },
       { scheduler }
     );
+    r.start();
 
     expect(r.getScheduleCount()).toBe(1);
     expect(runs).toBe(0);
@@ -257,52 +276,49 @@ describe('custom IScheduler, EventScheduler, and attach/detach (E6, E7, E8)', ()
     expect(runs).toBe(2);
 
     r.dispose();
+    scheduler.dispose();
     tick.dispose();
   });
 
-  it('[E6] getScheduleCount() counts scheduling events and fires onDidSchedule even if never executed', () => {
-    const a = new WritableValue(1);
+  it('[E6] getScheduleCount() counts scheduling events even if never executed', () => {
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1);
     let numReactions = 0;
-    let numScheduledEvents = 0;
     const noopScheduler: IScheduler = {
       schedule: () => {},
     };
 
     const r = new Reaction(
+      context,
       (reader) => {
         a.read(reader);
         numReactions++;
       },
       { scheduler: noopScheduler }
     );
-    r.onDidSchedule(() => {
-      numScheduledEvents++;
-    });
 
     r.attach();
     r.execute();
     expect(r.getScheduleCount()).toBe(0);
-    expect(numScheduledEvents).toBe(0);
     expect(numReactions).toBe(1);
 
     a.set(2);
     expect(r.getScheduleCount()).toBe(1);
-    expect(numScheduledEvents).toBe(1);
     expect(numReactions).toBe(1);
 
     a.set(3);
     expect(r.getScheduleCount()).toBe(2);
-    expect(numScheduledEvents).toBe(2);
     expect(numReactions).toBe(1);
 
     r.dispose();
   });
 
   it('[E8] attach() refreshes stale computed parents before re-attaching', () => {
-    const a = new WritableValue(1, { name: 'a' });
-    const c = new ComputedValue((reader) => a.read(reader) * 2, { name: 'c' });
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1, { name: 'a' });
+    const c = new ComputedValue(context, (reader) => a.read(reader) * 2, { name: 'c' });
     const seen: number[] = [];
-    const r = new Reaction((reader) => {
+    const r = new Reaction(context, (reader) => {
       seen.push(c.read(reader));
     });
 
@@ -311,8 +327,8 @@ describe('custom IScheduler, EventScheduler, and attach/detach (E6, E7, E8)', ()
     r.detach();
     a.set(5);
 
-    const trigger = new WritableValue(0);
-    const outer = Reaction.autorun((reader) => {
+    const trigger = new WritableValue(context, 0);
+    const outer = new Autorun(context, (reader) => {
       if (trigger.read(reader) === 1) {
         r.attach();
         r._maybeScheduleEffect();
@@ -325,27 +341,26 @@ describe('custom IScheduler, EventScheduler, and attach/detach (E6, E7, E8)', ()
     r.dispose();
   });
 
-  it('manages per-run getStore(), getDelayedStore(), options.store, and synchronous disposeReaction()', () => {
-    const a = new WritableValue(1);
+  it('manages per-run getStore(), getDelayedStore(), external DisposableStore registration, and synchronous disposeReaction()', () => {
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1);
     const events: string[] = [];
     const ownerStore = new DisposableStore();
 
-    Reaction.autorun(
-      (reader) => {
+    ownerStore.add(
+      new Autorun(context, (reader) => {
         const current = a.read(reader);
         events.push(`run:${current}`);
         reader.getStore().add(toDisposable(() => events.push(`store-dispose:${current}`)));
         reader
           .getDelayedStore()
           .add(toDisposable(() => events.push(`delayed-dispose:${current}`)));
-      },
-      { store: ownerStore }
+      })
     );
 
     expect(events).toEqual(['run:1']);
 
     a.set(2);
-    // `store` from run 1 disposes BEFORE run 2; `delayedStore` from run 1 disposes AFTER run 2.
     expect(events).toEqual(['run:1', 'store-dispose:1', 'run:2', 'delayed-dispose:1']);
 
     ownerStore.dispose();
@@ -359,10 +374,13 @@ describe('custom IScheduler, EventScheduler, and attach/detach (E6, E7, E8)', ()
     ]);
 
     // Synchronous self-disposal on initial run cleans up stores and detaches immediately.
-    const b = new WritableValue(10);
+    const b = new WritableValue<number, number>(context, 10, {
+      historyLength: 4,
+      computeDiff: (prev, next) => next - prev,
+    });
     let selfDisposedRuns = 0;
     let innerStoreDisposed = false;
-    const selfSub = Reaction.autorun((reader) => {
+    const selfSub = new Autorun(context, (reader) => {
       selfDisposedRuns++;
       b.read(reader);
       reader.getStore().add(
@@ -371,7 +389,9 @@ describe('custom IScheduler, EventScheduler, and attach/detach (E6, E7, E8)', ()
         })
       );
       reader.disposeReaction();
-      b.read(reader);
+      expect(b.read(reader)).toBe(10);
+      expect(b.readDiff(reader)).toBe(RESET_VALUE);
+      expect(reader.hasChanged(b)).toBe(true);
     });
 
     expect(selfSub.isDisposed()).toBe(true);

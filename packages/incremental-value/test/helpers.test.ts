@@ -1,20 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { ArraySet } from '../src/array-set.js';
+import { GLOBAL_START_EPOCH } from '../src/constants.js';
 import { attach, detach, equals, haveParentsChanged } from '../src/helpers.js';
 import {
   AbstractIncrementalValue,
   ComputedValue,
   ConstantValue,
+  IncrementalContext,
   Reaction,
   WritableValue,
 } from '../src/index.js';
 import type { GraphChildNode } from '../src/types.js';
 
-function createChild(): GraphChildNode {
+function createChild(context: IncrementalContext): GraphChildNode {
   return {
+    _context: context,
     _parents: [],
-    _parentEpochs: [],
-    _parentSet: new ArraySet(),
+    _parentEpochs: GLOBAL_START_EPOCH,
     _isEffectNode: false,
     _lastTraversedEpoch: 0,
     _debugAncestorEpochs: null,
@@ -26,28 +27,31 @@ function createChild(): GraphChildNode {
 describe('helpers and type guards', () => {
   describe('haveParentsChanged', () => {
     it('returns false when no parents exist', () => {
-      expect(haveParentsChanged(createChild())).toBe(false);
+      const context = new IncrementalContext();
+      expect(haveParentsChanged(createChild(context))).toBe(false);
     });
 
-    it('returns true when a parent epoch has changed', () => {
-      const parent = new WritableValue(1, { name: 'parent' });
-      const oldEpoch = parent.getLastChangedEpoch();
+    it('returns true when a single inline parent epoch has changed', () => {
+      const context = new IncrementalContext();
+      const parent = new WritableValue(context, 1, { name: 'parent' });
+      const oldEpoch = parent._getLastChangedEpoch();
 
-      const child = createChild();
+      const child = createChild(context);
       child._parents.push(parent);
-      child._parentEpochs.push(oldEpoch);
+      child._parentEpochs = oldEpoch;
 
       parent.set(2);
       expect(haveParentsChanged(child)).toBe(true);
     });
 
     it('returns true when any parent changed among multiple parents', () => {
-      const parent1 = new WritableValue(1, { name: 'parent1' });
-      const parent2 = new WritableValue(2, { name: 'parent2' });
+      const context = new IncrementalContext();
+      const parent1 = new WritableValue(context, 1, { name: 'parent1' });
+      const parent2 = new WritableValue(context, 2, { name: 'parent2' });
 
-      const child = createChild();
+      const child = createChild(context);
       child._parents.push(parent1, parent2);
-      child._parentEpochs.push(parent1.getLastChangedEpoch(), parent2.getLastChangedEpoch());
+      child._parentEpochs = [parent1._getLastChangedEpoch(), parent2._getLastChangedEpoch()];
 
       parent2.set(3);
       expect(haveParentsChanged(child)).toBe(true);
@@ -56,8 +60,9 @@ describe('helpers and type guards', () => {
 
   describe('attach & detach [CAP7]', () => {
     it('adds and removes children cleanly', () => {
-      const parent = new WritableValue(1, { name: 'parent' });
-      const child = createChild();
+      const context = new IncrementalContext();
+      const parent = new WritableValue(context, 1, { name: 'parent' });
+      const child = createChild(context);
 
       expect(parent._children.size()).toBe(0);
       attach(parent, child);
@@ -69,10 +74,11 @@ describe('helpers and type guards', () => {
     });
 
     it('children set is empty unless something is actively listening', () => {
-      const base = new WritableValue(1, { name: 'base' });
+      const context = new IncrementalContext();
+      const base = new WritableValue(context, 1, { name: 'base' });
       expect(base._children.isEmpty()).toBe(true);
 
-      const r = new Reaction((reader) => {
+      const r = new Reaction(context, (reader) => {
         base.read(reader);
       });
       r.start();
@@ -112,9 +118,10 @@ describe('helpers and type guards', () => {
     });
   });
 
-  describe('type guards [G1]', () => {
-    const w = new WritableValue(1);
-    const c = new ComputedValue((reader) => w.read(reader) * 2);
+  describe('type guards [G1] and custom AbstractIncrementalValue subclasses', () => {
+    const context = new IncrementalContext();
+    const w = new WritableValue(context, 1);
+    const c = new ComputedValue(context, (reader) => w.read(reader) * 2);
     const k = new ConstantValue(5);
     const nonValues = [null, undefined, 0, 1, NaN, 'hello', {}, [], () => {}, Symbol('s')];
 
@@ -136,10 +143,37 @@ describe('helpers and type guards', () => {
       }
     });
 
-    it('[G1] AbstractIncrementalValue.is matches all incremental value subclasses', () => {
+    it('[G1] ConstantValue.is matches only ConstantValue instances', () => {
+      expect(ConstantValue.is(k)).toBe(true);
+      expect(ConstantValue.is(w)).toBe(false);
+      expect(ConstantValue.is(c)).toBe(false);
+      for (const item of nonValues) {
+        expect(ConstantValue.is(item)).toBe(false);
+      }
+    });
+
+    it('[G1] AbstractIncrementalValue.is matches stateful subclasses and supports custom subclasses', () => {
+      class StaticContextValue extends AbstractIncrementalValue<number> {
+        private readonly _val: number;
+        public constructor(ctx: IncrementalContext, val: number) {
+          super(ctx);
+          this._val = val;
+        }
+        public getName(): string {
+          return 'StaticContextValue';
+        }
+        public get(): number {
+          return this._val;
+        }
+      }
+
+      const custom = new StaticContextValue(context, 99);
       expect(AbstractIncrementalValue.is(w)).toBe(true);
       expect(AbstractIncrementalValue.is(c)).toBe(true);
-      expect(AbstractIncrementalValue.is(k)).toBe(true);
+      expect(AbstractIncrementalValue.is(custom)).toBe(true);
+      expect(AbstractIncrementalValue.is(k)).toBe(false);
+      expect(custom.map((n) => n + 1).get()).toBe(100);
+      expect(custom.getLastChangedRevision().getContext()).toBe(context);
       for (const item of nonValues) {
         expect(AbstractIncrementalValue.is(item)).toBe(false);
       }

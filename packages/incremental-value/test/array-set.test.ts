@@ -24,6 +24,23 @@ describe('ArraySet', () => {
     expect(as.remove(0)).toBe(false);
   });
 
+  it('[AS1] handles undefined elements distinctly from empty slots', () => {
+    const as = new ArraySet<number | undefined>();
+    expect(as.isEmpty()).toBe(true);
+    expect(as.has(undefined)).toBe(false);
+
+    expect(as.add(undefined)).toBe(true);
+    expect(as.add(undefined)).toBe(false);
+    expect(as.isEmpty()).toBe(false);
+    expect(as.size()).toBe(1);
+    expect(as.has(undefined)).toBe(true);
+    expect([...as]).toEqual([undefined]);
+
+    expect(as.remove(undefined)).toBe(true);
+    expect(as.isEmpty()).toBe(true);
+    expect(as.has(undefined)).toBe(false);
+  });
+
   it('[AS2] has, size, isEmpty, visit, and iteration agree', () => {
     const as = new ArraySet<number>();
 
@@ -48,6 +65,26 @@ describe('ArraySet', () => {
     expect(as.size()).toBe(0);
     expect(as.has(1)).toBe(false);
     expect([...as]).toEqual([]);
+  });
+
+  it('[AS2] preserves visit and iteration order when removing and refilling slots', () => {
+    const items = new ArraySet<number>();
+    for (const n of [1, 2, 3, 4]) {
+      items.add(n);
+    }
+
+    items.remove(1);
+    items.remove(2);
+    items.add(5);
+    const visited: number[] = [];
+    items.visit((n) => visited.push(n));
+    expect(visited).toEqual([4, 3, 5]);
+    expect([...items]).toEqual(visited);
+
+    items.clear();
+    items.add(6);
+    items.add(7);
+    expect([...items]).toEqual([6, 7]);
   });
 
   it('[AS3] behaves identically across the array-to-set promotion boundary', () => {

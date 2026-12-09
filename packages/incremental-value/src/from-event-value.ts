@@ -2,10 +2,9 @@ import type { Event } from '@llvkagami/event';
 import type { IDisposable } from '@llvkagami/lifecycle';
 import { AbstractIncrementalValue } from './abstract-incremental-value.js';
 import { EMPTY_ARRAY, RESET_VALUE } from './constants.js';
-import { DebugNameData } from './debug-name.js';
 import { equals } from './helpers.js';
 import { HistoryBuffer } from './history-buffer.js';
-import { advanceGlobalEpoch, getGlobalEpoch, valueDidChange } from './transaction.js';
+import type { IncrementalContext, Revision } from './incremental-context.js';
 import type {
   ComputeDiff,
   EqualityComparer,
@@ -15,13 +14,14 @@ import type {
 
 /**
  * Bridges an imperative `@llvkagami/event` `Event<TEvent>` into a lazy `IIncrementalValue<T>`
- * (combining VS Code `FromEventObservable` lazy subscription semantics with `@tldraw/state` epoch
- * and `HistoryBuffer` tracking).
+ * bound to an {@link IncrementalContext} (combining VS Code `FromEventObservable` lazy subscription
+ * semantics with revision and `HistoryBuffer` tracking).
  *
  * Subscription lifecycle:
  * - **Unobserved**: Holds no listener on `event`. Calling `get()` or `read(undefined)` invokes
- *   `compute(undefined)` on demand and advances the epoch if the value changed.
- * - **Observed (`0 -> 1` active listeners)**: Subscribes to `event`; each firing invokes
+ *   `compute(undefined)` on demand and advances the context revision if the value changed.
+ * - **Observed (`0 -> 1` active listeners)**: Polls `compute(undefined)` to synchronize any change
+ *   that occurred while unobserved, then subscribes to `event`; each firing invokes
  *   `compute(eventPayload)` and updates the stored value, history buffer, and downstream
  *   reactions.
  * - **Unobserved again (`1 -> 0` active listeners) or `dispose()`**: Disposes the `Event`
@@ -30,6 +30,7 @@ import type {
  * @example
  * ```ts
  * const online = new FromEventValue(
+ *   context,
  *   connection.onDidChangeStatus,
  *   () => connection.isOnline(),
  *   { name: 'isOnline' }
@@ -43,7 +44,7 @@ export class FromEventValue<T, TEvent = unknown, TDiff = unknown>
   /** @internal */
   public readonly _isComputedNode = false as const;
 
-  private readonly _debugNameData: DebugNameData;
+  private readonly _name: string;
   private readonly _event: Event<TEvent>;
   private readonly _computeValue: (event: TEvent | undefined) => T;
   private readonly _isEqual: EqualityComparer<T>;
@@ -59,12 +60,13 @@ export class FromEventValue<T, TEvent = unknown, TDiff = unknown>
   private _isDisposed = false;
 
   public constructor(
+    context: IncrementalContext,
     event: Event<TEvent>,
     compute: (event: TEvent | undefined) => T,
     options?: FromEventValueOptions<T, TEvent, TDiff>
   ) {
-    super();
-    this._debugNameData = new DebugNameData(options?.owner, options?.name, compute);
+    super(context);
+    this._name = options?.name || compute.name || 'FromEventValue';
     this._event = event;
     this._computeValue = compute;
     this._isEqual = options?.isEqual ?? equals;
@@ -74,24 +76,21 @@ export class FromEventValue<T, TEvent = unknown, TDiff = unknown>
       this._historyBuffer = new HistoryBuffer<TDiff>(options.historyLength);
     }
     this._current = compute(undefined);
-    this._lastChangedEpoch = getGlobalEpoch();
+    this._lastChangedEpoch = context._epoch;
   }
 
   public getName(): string {
-    return this._debugNameData.getName(this, 'FromEventValue');
+    return this._name;
   }
 
   public get(): T {
     return this._evaluateWithoutCapture(false);
   }
 
-  public getLastChangedEpoch(): number {
-    return this._lastChangedEpoch;
-  }
-
-  public getDiffSince(epoch: number): RESET_VALUE | TDiff[] {
+  public override getDiffSince(revision: Revision): RESET_VALUE | TDiff[] {
+    this._ensureSameRevisionContext(revision);
     this._evaluateWithoutCapture(true);
-    return this._getDiffSinceWithoutCapture(epoch);
+    return this._getDiffSinceWithoutCapture(revision._epoch);
   }
 
   public isDisposed(): boolean {
@@ -105,6 +104,11 @@ export class FromEventValue<T, TEvent = unknown, TDiff = unknown>
     this._isDisposed = true;
     this._subscription?.dispose();
     this._subscription = undefined;
+  }
+
+  /** @internal */
+  public _getLastChangedEpoch(): number {
+    return this._lastChangedEpoch;
   }
 
   /** @internal */
@@ -133,14 +137,17 @@ export class FromEventValue<T, TEvent = unknown, TDiff = unknown>
     if (this._isDisposed) {
       return;
     }
-    this._subscription ??= this._event((payload) => {
-      const nextValue = this._computeValue(payload);
-      const explicitDiff =
-        this._getDiff !== undefined
-          ? this._getDiff(payload, this._current, nextValue)
-          : undefined;
-      this._applyNextValue(nextValue, explicitDiff);
-    });
+    if (this._subscription === undefined) {
+      this._applyNextValue(this._computeValue(undefined), undefined);
+      this._subscription = this._event((payload) => {
+        const nextValue = this._computeValue(payload);
+        const explicitDiff =
+          this._getDiff !== undefined
+            ? this._getDiff(payload, this._current, nextValue)
+            : undefined;
+        this._applyNextValue(nextValue, explicitDiff);
+      });
+    }
   }
 
   protected override _onLastChildRemoved(): void {
@@ -163,17 +170,11 @@ export class FromEventValue<T, TEvent = unknown, TDiff = unknown>
         explicitDiff !== undefined
           ? explicitDiff
           : this._computeDiff !== undefined
-            ? this._computeDiff(
-                this._current,
-                nextValue,
-                this._lastChangedEpoch,
-                getGlobalEpoch() + 1
-              )
+            ? this._computeDiff(this._current, nextValue)
             : RESET_VALUE;
     }
 
-    advanceGlobalEpoch();
-    const epoch = getGlobalEpoch();
+    const epoch = this._context._advanceEpoch();
 
     if (this._historyBuffer !== undefined) {
       this._historyBuffer.pushEntry(this._lastChangedEpoch, epoch, historyDiff);
@@ -183,7 +184,7 @@ export class FromEventValue<T, TEvent = unknown, TDiff = unknown>
     this._current = nextValue;
     this._lastChangedEpoch = epoch;
 
-    valueDidChange(this, previousValue);
+    this._context._valueDidChange(this, previousValue);
   }
 }
 

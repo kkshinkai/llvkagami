@@ -1,53 +1,44 @@
 import { Event } from '@llvkagami/event';
 import { AbstractDisposable, type DisposableStore, type IDisposable } from '@llvkagami/lifecycle';
-import { AbstractIncrementalValue } from './abstract-incremental-value.js';
-import { EMPTY_ARRAY, RESET_VALUE } from './constants.js';
-import { getGlobalEpoch } from './transaction.js';
+import { EMPTY_ARRAY, type RESET_VALUE } from './constants.js';
+import type { Revision } from './incremental-context.js';
+import type {
+  IIncrementalValue,
+  IIncrementalValueWithDiff,
+  IReader,
+  ValueOptions,
+} from './types.js';
 
 /**
- * Zero-overhead immutable `IIncrementalValue` whose value never changes after construction
+ * Context-free immutable `IIncrementalValue` whose value never changes after construction
  * (modeled after VS Code `ConstObservable`).
  *
- * `onDidChange`, `toEvent`, and `toEventLight` all return `Event.None`, and `keepObserved` returns
- * `AbstractDisposable.None` without allocating reactions or emitters.
+ * Carries no `IncrementalContext` and allocates no dependency-graph `_children` set, so a single
+ * `ConstantValue` (for example in a `public static readonly` field) can be read safely across any
+ * number of independent `IncrementalContext` instances without creating cross-context edges.
+ *
+ * `toEvent` and `toEventLight` return `Event.None`, `keepObserved` returns
+ * `AbstractDisposable.None`, `map` produces a new `ConstantValue`, and `flatten` unwraps and
+ * returns the inner `IIncrementalValue` directly.
  */
-export class ConstantValue<T> extends AbstractIncrementalValue<T, never> {
-  /** @internal */
-  public readonly _isComputedNode = false as const;
+export class ConstantValue<T> implements IIncrementalValue<T> {
+  /**
+   * Returns `true` if `value` is a `ConstantValue` instance.
+   */
+  public static is(value: unknown): value is ConstantValue<unknown> {
+    return value instanceof ConstantValue;
+  }
 
   private readonly _value: T;
   private readonly _name: string;
-  private readonly _epoch: number;
 
   public constructor(value: T, name = 'ConstantValue') {
-    super();
     this._value = value;
     this._name = name;
-    this._epoch = getGlobalEpoch();
   }
 
-  public override get onDidChange(): Event<T> {
-    return Event.None;
-  }
-
-  public override toEvent(_store?: DisposableStore): Event<T> {
-    return Event.None;
-  }
-
-  public override toEventLight(): Event<void> {
-    return Event.None;
-  }
-
-  public override keepObserved(_store?: DisposableStore): IDisposable {
-    return AbstractDisposable.None;
-  }
-
-  public override recomputeInitiallyAndOnChange(
-    _store: DisposableStore,
-    handleValue?: (value: T) => void
-  ): IDisposable {
-    handleValue?.(this._value);
-    return AbstractDisposable.None;
+  public getContext(): undefined {
+    return undefined;
   }
 
   public getName(): string {
@@ -58,24 +49,48 @@ export class ConstantValue<T> extends AbstractIncrementalValue<T, never> {
     return this._value;
   }
 
-  public getLastChangedEpoch(): number {
-    return this._epoch;
-  }
-
-  public getDiffSince(epoch: number): RESET_VALUE | never[] {
-    return this._getDiffSinceWithoutCapture(epoch);
-  }
-
-  /** @internal */
-  public _evaluateWithoutCapture(_ignoreErrors?: boolean): T {
+  public read(reader: IReader | undefined): T {
+    if (reader !== undefined) {
+      return reader.read(this);
+    }
     return this._value;
   }
 
-  /** @internal */
-  public _getDiffSinceWithoutCapture(epoch: number): RESET_VALUE | never[] {
-    if (epoch >= this._epoch) {
-      return EMPTY_ARRAY as never[];
-    }
-    return RESET_VALUE;
+  public readDiff(reader: IReader): RESET_VALUE | never[] {
+    return reader.readDiff(this) as RESET_VALUE | never[];
+  }
+
+  public getDiffSince(_revision: Revision): RESET_VALUE | never[] {
+    return EMPTY_ARRAY as unknown as never[];
+  }
+
+  public toEvent(_store?: DisposableStore): Event<T> {
+    return Event.None;
+  }
+
+  public toEventLight(): Event<void> {
+    return Event.None;
+  }
+
+  public keepObserved(_store?: DisposableStore): IDisposable {
+    return AbstractDisposable.None;
+  }
+
+  public recomputeInitiallyAndOnChange(
+    _store: DisposableStore,
+    handleValue?: (value: T) => void
+  ): IDisposable {
+    handleValue?.(this._value);
+    return AbstractDisposable.None;
+  }
+
+  public map<TOut>(project: (value: T) => TOut, options?: ValueOptions<TOut>): ConstantValue<TOut> {
+    return new ConstantValue(project(this._value), options?.name ?? `${this._name}.mapped`);
+  }
+
+  public flatten<TInner>(
+    this: ConstantValue<IIncrementalValueWithDiff<TInner, any>>
+  ): IIncrementalValue<TInner> {
+    return this._value;
   }
 }

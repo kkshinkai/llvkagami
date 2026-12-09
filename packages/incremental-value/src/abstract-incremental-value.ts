@@ -1,15 +1,13 @@
 import { Emitter, type Event } from '@llvkagami/event';
-import {
-  toDisposable,
-  type DisposableStore,
-  type IDisposable,
-} from '@llvkagami/lifecycle';
+import type { DisposableStore, IDisposable } from '@llvkagami/lifecycle';
 import { ArraySet } from './array-set.js';
-import type { RESET_VALUE } from './constants.js';
-import { equals } from './helpers.js';
-import { Reaction } from './reaction.js';
+import { GLOBAL_START_EPOCH, RESET_VALUE } from './constants.js';
+import { attach, detach, equals } from './helpers.js';
+import { Revision, type IncrementalContext } from './incremental-context.js';
+import { Autorun, Reaction } from './reaction.js';
 import type {
   GraphChildNode,
+  GraphEffectNode,
   GraphParentNode,
   IIncrementalValue,
   IIncrementalValueWithDiff,
@@ -18,6 +16,7 @@ import type {
 } from './types.js';
 
 type ComputedFactory = <T>(
+  context: IncrementalContext,
   compute: (reader: IReader) => T,
   options?: ValueOptions<T>
 ) => IIncrementalValue<T>;
@@ -25,8 +24,8 @@ type ComputedFactory = <T>(
 let createDerivedValue: ComputedFactory | undefined;
 
 /**
- * Registers the `ComputedValue` constructor so `map` and `flatten` on `AbstractIncrementalValue`
- * avoid a circular ES module `extends` dependency.
+ * Registers the `ComputedValue` constructor once at module initialization so `map` and `flatten` on
+ * `AbstractIncrementalValue` avoid a circular ES module `extends` dependency.
  *
  * @internal
  */
@@ -47,15 +46,64 @@ function attachDisposable<T extends IDisposable>(
 }
 
 /**
- * Abstract base class for all incremental value implementations (`WritableValue`,
- * `DisposableWritableValue`, `ComputedValue`, `ConstantValue`, `FromEventValue`, and custom
- * subclasses).
+ * Lightweight passive effect node attached by {@link AbstractIncrementalValue.keepObserved} to keep
+ * upstream liveness hooks and traversal-epoch caches active without forcing eager recomputation on
+ * every write.
+ */
+class KeepAliveObserverNode implements GraphEffectNode, IDisposable {
+  public readonly _context: IncrementalContext;
+  public readonly _isEffectNode = true as const;
+  public _lastTraversedEpoch = GLOBAL_START_EPOCH;
+  public readonly _isAttaching = false;
+  public _debugAncestorEpochs: Map<GraphParentNode, number> | null = null;
+  public readonly _parents: GraphParentNode[];
+  public _parentEpochs: number | number[] = GLOBAL_START_EPOCH;
+
+  private readonly _target: GraphParentNode;
+  private _isDisposed = false;
+
+  public constructor(target: GraphParentNode) {
+    this._context = target._context;
+    this._target = target;
+    this._parents = [target];
+    attach(target, this);
+  }
+
+  public getName(): string {
+    return `${this._target.getName()}.keepObserved`;
+  }
+
+  public isActivelyListening(): boolean {
+    return !this._isDisposed;
+  }
+
+  public _maybeScheduleEffect(): void {
+    // Passive observer: marks upstream `_lastTraversedEpoch` during graph traversal without
+    // forcing eager recomputation until a consumer reads the value.
+  }
+
+  public dispose(): void {
+    if (this._isDisposed) {
+      return;
+    }
+    this._isDisposed = true;
+    detach(this._target, this);
+    this._parents.length = 0;
+  }
+}
+
+/**
+ * Abstract base class for context-bound stateful incremental values (`WritableValue`,
+ * `DisposableWritableValue`, `ComputedValue`, `FromEventValue`, and custom subclasses).
  *
- * Encapsulates internal dependency-graph child sets while providing standard implementations of:
- * - {@link read} and {@link readDiffSince} (delegating to `reader` when defined, or untracked
- *   `get()` / `getDiffSince()` when `undefined`).
- * - {@link onDidChange}, {@link toEvent}, and {@link toEventLight} backed by `@llvkagami/event`.
- * - {@link keepObserved}, {@link recomputeInitiallyAndOnChange}, {@link map}, and {@link flatten}.
+ * Encapsulates internal dependency-graph child sets and context ownership while providing standard
+ * implementations of:
+ * - {@link read} and {@link readDiff} (delegating to `reader` when defined, or untracked `get()`
+ *   when `reader` is `undefined`).
+ * - {@link getDiffSince} and {@link getLastChangedRevision} with cross-context validation.
+ * - {@link toEvent} and {@link toEventLight} backed by `@llvkagami/event`.
+ * - {@link keepObserved}, {@link recomputeInitiallyAndOnChange}, {@link map}, and {@link flatten}
+ *   automatically inheriting this value's {@link IncrementalContext}.
  * - Protected {@link _onFirstChildAdded} and {@link _onLastChildRemoved} hooks invoked when active
  *   downstream listeners transition `0 -> 1` and `1 -> 0`.
  */
@@ -70,26 +118,48 @@ export abstract class AbstractIncrementalValue<T, TDiff = unknown>
   }
 
   /** @internal */
+  public readonly _context: IncrementalContext;
+  /** @internal */
   public readonly _children = new ArraySet<GraphChildNode>();
   /** @internal */
-  public abstract readonly _isComputedNode: boolean;
+  public readonly _isComputedNode: boolean = false;
 
-  private _onDidChangeEvent: Event<T> | undefined = undefined;
+  protected constructor(context: IncrementalContext) {
+    this._context = context;
+  }
 
-  public get onDidChange(): Event<T> {
-    this._onDidChangeEvent ??= this.toEvent();
-    return this._onDidChangeEvent;
+  /**
+   * Returns the owning {@link IncrementalContext} of this value.
+   */
+  public getContext(): IncrementalContext {
+    return this._context;
+  }
+
+  /**
+   * Returns an opaque {@link Revision} marking when this value last transitioned to a distinct
+   * value.
+   */
+  public getLastChangedRevision(): Revision {
+    return Revision._create(this._context, this._getLastChangedEpoch());
   }
 
   public abstract getName(): string;
   public abstract get(): T;
-  public abstract getLastChangedEpoch(): number;
-  public abstract getDiffSince(epoch: number): RESET_VALUE | TDiff[];
 
   /** @internal */
-  public abstract _evaluateWithoutCapture(ignoreErrors?: boolean): T;
+  public _getLastChangedEpoch(): number {
+    return this._context._epoch;
+  }
+
   /** @internal */
-  public abstract _getDiffSinceWithoutCapture(epoch: number): RESET_VALUE | TDiff[];
+  public _evaluateWithoutCapture(_ignoreErrors?: boolean): T {
+    return this.get();
+  }
+
+  /** @internal */
+  public _getDiffSinceWithoutCapture(_epoch: number): RESET_VALUE | TDiff[] {
+    return RESET_VALUE;
+  }
 
   public read(reader: IReader | undefined): T {
     if (reader !== undefined) {
@@ -98,11 +168,13 @@ export abstract class AbstractIncrementalValue<T, TDiff = unknown>
     return this.get();
   }
 
-  public readDiffSince(reader: IReader | undefined, epoch: number): RESET_VALUE | TDiff[] {
-    if (reader !== undefined) {
-      return reader.readDiffSince(this, epoch);
-    }
-    return this.getDiffSince(epoch);
+  public readDiff(reader: IReader): RESET_VALUE | TDiff[] {
+    return reader.readDiff(this);
+  }
+
+  public getDiffSince(revision: Revision): RESET_VALUE | TDiff[] {
+    this._ensureSameRevisionContext(revision);
+    return this._getDiffSinceWithoutCapture(revision._epoch);
   }
 
   public toEvent(store?: DisposableStore): Event<T> {
@@ -110,6 +182,7 @@ export abstract class AbstractIncrementalValue<T, TDiff = unknown>
     let baselineValue: T | undefined;
 
     const reaction = new Reaction(
+      this._context,
       (reader) => {
         let current: T;
         try {
@@ -131,7 +204,7 @@ export abstract class AbstractIncrementalValue<T, TDiff = unknown>
           emitter.fire(current);
         }
       },
-      { name: () => `${this.getName()}.toEvent` }
+      { name: `${this.getName()}.toEvent` }
     );
 
     const emitter = new Emitter<T>({
@@ -164,7 +237,8 @@ export abstract class AbstractIncrementalValue<T, TDiff = unknown>
       let hasBaseline = false;
       let baselineValue: T | undefined;
 
-      const reaction = Reaction.autorun(
+      const subscription = new Autorun(
+        this._context,
         (reader) => {
           let current: T;
           try {
@@ -186,70 +260,61 @@ export abstract class AbstractIncrementalValue<T, TDiff = unknown>
             listener.call(thisArgs);
           }
         },
-        { name: () => `${this.getName()}.toEventLight` }
+        { name: `${this.getName()}.toEventLight` }
       );
 
-      return attachDisposable(reaction, disposables);
+      return attachDisposable(subscription, disposables);
     };
   }
 
   public keepObserved(store?: DisposableStore): IDisposable {
-    const reaction = new Reaction(
-      (reader) => {
-        try {
-          this.read(reader);
-        } catch {
-          // Keep the dependency edge attached even across error states.
-        }
-      },
-      { name: () => `${this.getName()}.keepObserved` }
-    );
-    reaction.start({ force: true });
-    const registration = toDisposable(() => reaction.dispose());
+    const observer = new KeepAliveObserverNode(this);
     if (store !== undefined) {
-      store.add(registration);
+      store.add(observer);
     }
-    return registration;
+    return observer;
   }
 
   public recomputeInitiallyAndOnChange(
     store: DisposableStore,
     handleValue?: (value: T) => void
   ): IDisposable {
-    return Reaction.autorun(
-      (reader) => {
-        const value = this.read(reader);
-        handleValue?.(value);
-      },
-      {
-        name: () => `${this.getName()}.recomputeInitiallyAndOnChange`,
-        store,
-      }
+    return store.add(
+      new Autorun(
+        this._context,
+        (reader) => {
+          const value = this.read(reader);
+          handleValue?.(value);
+        },
+        { name: `${this.getName()}.recomputeInitiallyAndOnChange` }
+      )
     );
   }
 
   public map<TOut>(
-    project: (value: T, reader: IReader) => TOut,
+    project: (value: T) => TOut,
     options?: ValueOptions<TOut>
   ): IIncrementalValue<TOut> {
     if (createDerivedValue === undefined) {
       throw new Error('ComputedValue factory has not been initialized');
     }
     return createDerivedValue(
-      (reader) => project(this.read(reader), reader),
-      options ?? { name: () => `${this.getName()}.mapped` }
+      this._context,
+      (reader) => project(this.read(reader)),
+      options ?? { name: `${this.getName()}.mapped` }
     );
   }
 
   public flatten<TInner>(
-    this: IIncrementalValueWithDiff<IIncrementalValueWithDiff<TInner, any>, any>
+    this: AbstractIncrementalValue<IIncrementalValueWithDiff<TInner, any>, any>
   ): IIncrementalValue<TInner> {
     if (createDerivedValue === undefined) {
       throw new Error('ComputedValue factory has not been initialized');
     }
     return createDerivedValue(
+      this._context,
       (reader) => this.read(reader).read(reader),
-      { name: () => `${this.getName()}.flattened` }
+      { name: `${this.getName()}.flattened` }
     );
   }
 
@@ -261,6 +326,14 @@ export abstract class AbstractIncrementalValue<T, TDiff = unknown>
   /** @internal */
   public _notifyLastChildRemoved(): void {
     this._onLastChildRemoved();
+  }
+
+  protected _ensureSameRevisionContext(revision: Revision): void {
+    if (revision._context !== this._context) {
+      throw new Error(
+        `Revision belongs to a different IncrementalContext than '${this.getName()}'`
+      );
+    }
   }
 
   protected _isEqualForEvent(a: T, b: T): boolean {

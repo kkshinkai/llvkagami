@@ -2,13 +2,11 @@ import {
   AbstractIncrementalValue,
   registerComputedFactory,
 } from './abstract-incremental-value.js';
-import { ArraySet } from './array-set.js';
 import { CaptureSession } from './capture.js';
 import { EMPTY_ARRAY, GLOBAL_START_EPOCH, RESET_VALUE, UNINITIALIZED } from './constants.js';
-import { DebugNameData } from './debug-name.js';
 import { equals, haveParentsChanged } from './helpers.js';
 import { HistoryBuffer } from './history-buffer.js';
-import { getGlobalEpoch, getIsInTransaction } from './transaction.js';
+import type { IncrementalContext, Revision } from './incremental-context.js';
 import {
   WithDiff,
   type ComputeDiff,
@@ -20,27 +18,32 @@ import {
 } from './types.js';
 
 /**
- * Lazily evaluated, epoch-cached derived incremental value.
+ * Lazily evaluated, revision-cached derived incremental value bound to an
+ * {@link IncrementalContext}.
  *
  * Caching and invalidation guarantees:
  * - **Lazy**: `compute` never runs at construction; it first runs on the first `get()`,
- *   `read(reader)`, or `getDiffSince()`.
- * - **Cached**: Even without active `Reaction` subscribers, repeated reads reuse the cached value
- *   without re-running `compute` unless a captured parent's `lastChangedEpoch` advanced. When
- *   actively observed outside a transaction, unchanged subtrees short-circuit in O(1) via
- *   traversal epochs without scanning parents.
+ *   `read(reader)`, `readDiff(reader)`, or `getDiffSince(revision)`.
+ * - **Cached**: Even without active downstream subscribers, repeated reads reuse the cached value
+ *   without re-running `compute` unless a captured parent changed. When actively observed outside a
+ *   transaction, unchanged subtrees short-circuit in O(1) via traversal epochs without scanning
+ *   parents.
  * - **Value deduplication**: When recomputation yields an equal value (`options?.isEqual`, else
- *   `===`, `Object.is`, or `previous.equals(next)`), the previous object reference and
- *   `lastChangedEpoch` are retained so downstream computations do not recompute.
+ *   `===`, `Object.is`, or `previous.equals(next)`), the previous object reference and change
+ *   revision are retained so downstream computations do not recompute.
  * - **Error caching**: Thrown errors are cached and rethrown until a parent changes; entering the
  *   error state clears the history buffer and resets `previousValue` to {@link UNINITIALIZED} upon
  *   recovery.
  *
  * @example
  * ```ts
- * const width = new WritableValue(100);
- * const height = new WritableValue(50);
- * const area = new ComputedValue((reader) => width.read(reader) * height.read(reader));
+ * const context = new IncrementalContext();
+ * const width = new WritableValue(context, 100);
+ * const height = new WritableValue(context, 50);
+ * const area = new ComputedValue(
+ *   context,
+ *   (reader) => width.read(reader) * height.read(reader)
+ * );
  * ```
  */
 export class ComputedValue<T, TDiff = unknown> extends AbstractIncrementalValue<T, TDiff> {
@@ -68,17 +71,14 @@ export class ComputedValue<T, TDiff = unknown> extends AbstractIncrementalValue<
   /** @internal */
   public _debugAncestorEpochs: Map<GraphParentNode, number> | null = null;
   /** @internal */
-  public readonly _parentSet = new ArraySet<GraphParentNode>();
-  /** @internal */
   public readonly _parents: GraphParentNode[] = [];
   /** @internal */
-  public readonly _parentEpochs: number[] = [];
+  public _parentEpochs: number | number[] = GLOBAL_START_EPOCH;
 
-  private readonly _debugNameData: DebugNameData;
+  private readonly _name: string;
   private readonly _compute: (
     reader: IReader,
-    previousValue: T | UNINITIALIZED,
-    lastComputedEpoch: number
+    previousValue: T | UNINITIALIZED
   ) => T | WithDiff<T, TDiff>;
   private readonly _isEqual: EqualityComparer<T>;
   private readonly _computeDiff: ComputeDiff<T, TDiff> | undefined;
@@ -90,15 +90,12 @@ export class ComputedValue<T, TDiff = unknown> extends AbstractIncrementalValue<
   private _error: { readonly thrownValue: unknown } | null = null;
 
   public constructor(
-    compute: (
-      reader: IReader,
-      previousValue: T | UNINITIALIZED,
-      lastComputedEpoch: number
-    ) => T | WithDiff<T, TDiff>,
+    context: IncrementalContext,
+    compute: (reader: IReader, previousValue: T | UNINITIALIZED) => T | WithDiff<T, TDiff>,
     options?: ValueOptions<T, TDiff>
   ) {
-    super();
-    this._debugNameData = new DebugNameData(options?.owner, options?.name, compute);
+    super(context);
+    this._name = options?.name || compute.name || 'ComputedValue';
     this._compute = compute;
     this._isEqual = options?.isEqual ?? equals;
     if (options?.historyLength) {
@@ -108,12 +105,12 @@ export class ComputedValue<T, TDiff = unknown> extends AbstractIncrementalValue<
   }
 
   public getName(): string {
-    return this._debugNameData.getName(this, 'ComputedValue');
+    return this._name;
   }
 
   /**
-   * Returns `true` when at least one active `Reaction` is listening to this `ComputedValue`
-   * directly or transitively.
+   * Returns `true` when at least one active effect or observer is listening to this
+   * `ComputedValue` directly or transitively.
    */
   public isActivelyListening(): boolean {
     return !this._children.isEmpty();
@@ -123,29 +120,31 @@ export class ComputedValue<T, TDiff = unknown> extends AbstractIncrementalValue<
     return this._evaluateWithoutCapture(false);
   }
 
-  public getLastChangedEpoch(): number {
-    return this._lastChangedEpoch;
+  public override getDiffSince(revision: Revision): RESET_VALUE | TDiff[] {
+    this._ensureSameRevisionContext(revision);
+    this._evaluateWithoutCapture(true);
+    return this._getDiffSinceWithoutCapture(revision._epoch);
   }
 
-  public getDiffSince(epoch: number): RESET_VALUE | TDiff[] {
-    this._evaluateWithoutCapture(true);
-    return this._getDiffSinceWithoutCapture(epoch);
+  /** @internal */
+  public _getLastChangedEpoch(): number {
+    return this._lastChangedEpoch;
   }
 
   /** @internal */
   public _evaluateWithoutCapture(ignoreErrors?: boolean): T {
     const isNew = this._lastChangedEpoch === GLOBAL_START_EPOCH;
-    const globalEpoch = getGlobalEpoch();
+    const currentEpoch = this._context._epoch;
 
     if (
       !isNew &&
-      (this._lastCheckedEpoch === globalEpoch ||
+      (this._lastCheckedEpoch === currentEpoch ||
         (this.isActivelyListening() &&
-          !getIsInTransaction() &&
+          !this._context.isInTransaction() &&
           this._lastTraversedEpoch <= this._lastCheckedEpoch) ||
         !haveParentsChanged(this))
     ) {
-      this._lastCheckedEpoch = globalEpoch;
+      this._lastCheckedEpoch = currentEpoch;
       if (this._error !== null) {
         if (!ignoreErrors) {
           throw this._error.thrownValue;
@@ -155,12 +154,14 @@ export class ComputedValue<T, TDiff = unknown> extends AbstractIncrementalValue<
       return this._state as T;
     }
 
-    const session = new CaptureSession(this);
+    const baselineEpoch =
+      this._state === UNINITIALIZED ? GLOBAL_START_EPOCH : this._lastCheckedEpoch;
+    const session = new CaptureSession(this, baselineEpoch);
     try {
-      const result = this._compute(session, this._state, this._lastCheckedEpoch);
+      const result = this._compute(session, this._state);
       const nextValue = result instanceof WithDiff ? result.value : result;
       const wasUninitialized = this._state === UNINITIALIZED;
-      const epoch = getGlobalEpoch();
+      const epoch = this._context._epoch;
 
       if (wasUninitialized || !this._isEqual(this._state as T, nextValue)) {
         if (this._historyBuffer !== undefined && !wasUninitialized) {
@@ -171,12 +172,7 @@ export class ComputedValue<T, TDiff = unknown> extends AbstractIncrementalValue<
             explicitDiff !== undefined
               ? explicitDiff
               : this._computeDiff !== undefined
-                ? this._computeDiff(
-                    this._state as T,
-                    nextValue,
-                    this._lastCheckedEpoch,
-                    epoch
-                  )
+                ? this._computeDiff(this._state as T, nextValue)
                 : RESET_VALUE
           );
         }
@@ -188,7 +184,7 @@ export class ComputedValue<T, TDiff = unknown> extends AbstractIncrementalValue<
       this._lastCheckedEpoch = epoch;
       return this._state as T;
     } catch (thrownValue) {
-      const epoch = getGlobalEpoch();
+      const epoch = this._context._epoch;
       if (this._error === null) {
         this._state = UNINITIALIZED;
         this._lastChangedEpoch = epoch;
@@ -215,12 +211,23 @@ export class ComputedValue<T, TDiff = unknown> extends AbstractIncrementalValue<
     return this._historyBuffer?.getChangesSince(epoch) ?? RESET_VALUE;
   }
 
+  protected override _onFirstChildAdded(): void {
+    // If this computed was previously evaluated at an older epoch while unobserved, mark its
+    // traversal epoch dirty so a passive `keepObserved` attachment forces a parent check on the
+    // next `get()` before trusting the O(1) traversal-epoch fast path.
+    if (this._lastCheckedEpoch < this._context._epoch) {
+      this._lastTraversedEpoch = this._context._epoch;
+    }
+  }
+
   protected override _isEqualForEvent(a: T, b: T): boolean {
     return this._isEqual(a, b);
   }
 }
 
-registerComputedFactory((compute, options) => new ComputedValue(compute, options));
+registerComputedFactory(
+  (context, compute, options) => new ComputedValue(context, compute, options)
+);
 
 const _assertComputedChild: GraphChildNode = null as unknown as ComputedValue<unknown, unknown>;
 void _assertComputedChild;

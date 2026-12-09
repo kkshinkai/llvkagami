@@ -1,6 +1,6 @@
 # Llvkagami Incremental Value
 
-Epoch-tracked incremental value primitives with explicit dependency readers, bounded diff history buffers, reactions, and rollbackable transactions for TypeScript.
+Context-isolated incremental value primitives with explicit dependency readers, bounded diff history buffers, reactions, and rollbackable transactions for TypeScript.
 
 ## Install
 
@@ -10,50 +10,55 @@ npm install @llvkagami/incremental-value
 
 ## Overview
 
+- **Context & transactions**: `IncrementalContext`, `Transaction`, `ITransactionScope`, `Revision`
 - **Values**: `IIncrementalValue`, `IIncrementalValueWithDiff`, `IWritableIncrementalValue`, `AbstractIncrementalValue`, `WritableValue`, `DisposableWritableValue`, `ComputedValue`, `ConstantValue`, `FromEventValue`
 - **Explicit tracking & diffs**: `IReader`, `IReactionReader`, `WithDiff`, `RESET_VALUE`, `UNINITIALIZED`, `EMPTY_ARRAY`, `IEquatable`, `EqualityComparer`, `ComputeDiff`
-- **Reactions & scheduling**: `Reaction`, `IScheduler`, `EventScheduler`
-- **Transactions**: `Transaction`, `ITransactionScope`
+- **Effects & scheduling**: `AbstractReaction`, `Autorun`, `Reaction`, `IScheduler`, `EventScheduler`
 
-Detailed epoch invariants, diff-history retention rules, error-caching behavior, transaction rollback contracts, and examples are documented in the JSDoc comments shipped with the type declarations.
+Detailed context-isolation rules, diff-history retention invariants, error-caching behavior, transaction rollback contracts, and examples are documented in the JSDoc comments shipped with the type declarations.
 
 ## Example
 
 ```ts
 import { AbstractDisposable } from '@llvkagami/lifecycle';
 import {
+  Autorun,
   ComputedValue,
-  Reaction,
-  Transaction,
+  ConstantValue,
+  IncrementalContext,
   WritableValue,
   type IReader,
 } from '@llvkagami/incremental-value';
 
 class ViewportModel extends AbstractDisposable {
+  public static readonly MIN_ZOOM = new ConstantValue(0.1);
+
+  private readonly _context: IncrementalContext;
   private readonly _x: WritableValue<number>;
   private readonly _zoom: WritableValue<number>;
   private readonly _scaledX: ComputedValue<number>;
 
-  public constructor() {
+  public constructor(context: IncrementalContext) {
     super();
-    this._x = new WritableValue(0, { owner: this });
-    this._zoom = new WritableValue(1, { owner: this });
+    this._context = context;
+    this._x = new WritableValue(context, 0);
+    this._zoom = new WritableValue(context, 1);
     this._scaledX = new ComputedValue(
-      (reader) => this._x.read(reader) * this._zoom.read(reader),
-      { owner: this }
+      context,
+      (reader) => this._x.read(reader) * Math.max(this._zoom.read(reader), ViewportModel.MIN_ZOOM.read(reader))
     );
   }
 
-  public getScaledX(reader?: IReader): number {
+  public readScaledX(reader?: IReader): number {
     return this._scaledX.read(reader);
   }
 
   public updateViewport(x: number, zoom: number): void {
-    const tx = new Transaction();
+    const tx = this._context.beginTransaction();
     try {
       this._x.set(x);
-      if (zoom <= 0) {
-        throw new RangeError('Zoom must be positive');
+      if (zoom < ViewportModel.MIN_ZOOM.get()) {
+        throw new RangeError('Zoom below minimum');
       }
       this._zoom.set(zoom);
       tx.commit();
@@ -63,9 +68,10 @@ class ViewportModel extends AbstractDisposable {
   }
 }
 
-const model = new ViewportModel();
-const subscription = Reaction.autorun((reader) => {
-  console.log(model.getScaledX(reader));
+const context = new IncrementalContext();
+const model = new ViewportModel(context);
+const subscription = new Autorun(context, (reader) => {
+  console.log(model.readScaledX(reader));
 });
 subscription.dispose();
 model.dispose();

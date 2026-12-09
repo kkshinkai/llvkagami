@@ -1,15 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
-import { GLOBAL_START_EPOCH } from '../src/constants.js';
 import {
+  Autorun,
   ComputedValue,
   ConstantValue,
-  Reaction,
-  Transaction,
+  IncrementalContext,
   WritableValue,
   type IIncrementalValue,
   type IReader,
 } from '../src/index.js';
-import { advanceGlobalEpoch } from '../src/transaction.js';
 
 function getLastCheckedEpoch(derivation: ComputedValue<any>): number {
   return (derivation as any)._lastCheckedEpoch;
@@ -17,9 +15,10 @@ function getLastCheckedEpoch(derivation: ComputedValue<any>): number {
 
 describe('ComputedValue (C)', () => {
   it('[C1] is lazy: compute does not run until the first get or read', () => {
-    const a = new WritableValue(1, { name: 'a' });
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1, { name: 'a' });
     const double = vi.fn((reader: IReader) => a.read(reader) * 2);
-    const derivation = new ComputedValue(double, { name: 'double' });
+    const derivation = new ComputedValue(context, double, { name: 'double' });
 
     expect(double).toHaveBeenCalledTimes(0);
 
@@ -31,50 +30,52 @@ describe('ComputedValue (C)', () => {
   });
 
   it('[C2] recomputes only when a parent has changed', () => {
-    const a = new WritableValue(1);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1);
     const double = vi.fn((reader: IReader) => a.read(reader) * 2);
-    const derivation = new ComputedValue(double);
-    const startEpoch = Transaction.getCurrentEpoch();
+    const derivation = new ComputedValue(context, double);
+    const startRev = context.getRevision();
 
     expect(derivation.get()).toBe(2);
     expect(double).toHaveBeenCalledTimes(1);
-    expect(derivation.getLastChangedEpoch()).toBe(startEpoch);
+    expect(derivation.getLastChangedRevision().equals(startRev)).toBe(true);
 
     expect(derivation.get()).toBe(2);
     expect(derivation.get()).toBe(2);
     expect(double).toHaveBeenCalledTimes(1);
-    expect(derivation.getLastChangedEpoch()).toBe(startEpoch);
+    expect(derivation.getLastChangedRevision().equals(startRev)).toBe(true);
 
     a.set(2);
-    const nextEpoch = Transaction.getCurrentEpoch();
-    expect(nextEpoch > startEpoch).toBe(true);
+    const nextRev = context.getRevision();
+    expect(nextRev.compareTo(startRev)).toBe(1);
 
     expect(double).toHaveBeenCalledTimes(1);
-    expect(derivation.getLastChangedEpoch()).toBe(startEpoch);
+    expect(derivation.getLastChangedRevision().equals(startRev)).toBe(true);
     expect(derivation.get()).toBe(4);
 
     expect(double).toHaveBeenCalledTimes(2);
-    expect(derivation.getLastChangedEpoch()).toBe(nextEpoch);
+    expect(derivation.getLastChangedRevision().equals(nextRev)).toBe(true);
 
-    const unrelated = new WritableValue(1);
+    const unrelated = new WritableValue(context, 1);
     unrelated.set(2);
     unrelated.set(3);
 
     expect(derivation.get()).toBe(4);
     expect(double).toHaveBeenCalledTimes(2);
-    expect(derivation.getLastChangedEpoch()).toBe(nextEpoch);
+    expect(derivation.getLastChangedRevision().equals(nextRev)).toBe(true);
   });
 
   it('[C2] updates lastCheckedEpoch without recomputing when epoch advances for unrelated reasons', () => {
-    const startEpoch = Transaction.getCurrentEpoch();
-    const a = new WritableValue(1);
+    const context = new IncrementalContext();
+    const startEpoch = context._epoch;
+    const a = new WritableValue(context, 1);
     const double = vi.fn((reader: IReader) => a.read(reader) * 2);
-    const derivation = new ComputedValue(double);
+    const derivation = new ComputedValue(context, double);
 
     derivation.get();
     expect(getLastCheckedEpoch(derivation)).toEqual(startEpoch);
 
-    advanceGlobalEpoch();
+    context._advanceEpoch();
     derivation.get();
 
     expect(getLastCheckedEpoch(derivation)).toBeGreaterThan(startEpoch);
@@ -82,9 +83,10 @@ describe('ComputedValue (C)', () => {
   });
 
   it('[C3] never recomputes if the first execution captured no parents', () => {
+    const context = new IncrementalContext();
     const derive = vi.fn(() => 1);
-    const startEpoch = Transaction.getCurrentEpoch();
-    const derivation = new ComputedValue(derive);
+    const startRev = context.getRevision();
+    const derivation = new ComputedValue(context, derive);
 
     expect(derive).toHaveBeenCalledTimes(0);
 
@@ -92,41 +94,43 @@ describe('ComputedValue (C)', () => {
     expect(derivation.get()).toBe(1);
     expect(derive).toHaveBeenCalledTimes(1);
 
-    advanceGlobalEpoch();
-    advanceGlobalEpoch();
+    context._advanceEpoch();
+    context._advanceEpoch();
 
     expect(derivation.get()).toBe(1);
     expect(derivation.get()).toBe(1);
     expect(derive).toHaveBeenCalledTimes(1);
     expect(derivation._parents.length).toBe(0);
-    expect(derivation.getLastChangedEpoch()).toBe(startEpoch);
+    expect(derivation.getLastChangedRevision().equals(startRev)).toBe(true);
   });
 
-  it('[C4] passes previousValue and lastComputedEpoch to compute', () => {
-    const a = new WritableValue(1, { name: 'a' });
-    const calls: Array<[unknown, number]> = [];
-    const derivation = new ComputedValue((reader, prev, lastComputedEpoch) => {
-      calls.push([prev, lastComputedEpoch]);
+  it('[C4] passes previousValue without leaking raw epoch numbers', () => {
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1, { name: 'a' });
+    const calls: Array<{ readonly prev: unknown; readonly argCount: number }> = [];
+    const derivation = new ComputedValue(context, function computeDouble(reader, prev) {
+      calls.push({ prev, argCount: arguments.length });
       return a.read(reader) * 2;
     });
 
+    expect(derivation.getName()).toBe('computeDouble');
     expect(derivation.get()).toBe(2);
-    expect(ComputedValue.isUninitialized(calls[0][0])).toBe(true);
-    expect(calls[0][1]).toBe(GLOBAL_START_EPOCH);
-
-    const firstComputedEpoch = Transaction.getCurrentEpoch();
+    expect(ComputedValue.isUninitialized(calls[0].prev)).toBe(true);
+    expect(calls[0].argCount).toBe(2);
 
     a.set(2);
 
     expect(derivation.get()).toBe(4);
-    expect(ComputedValue.isUninitialized(calls[1][0])).toBe(false);
-    expect(calls[1][0]).toBe(2);
-    expect(calls[1][1]).toBe(firstComputedEpoch);
+    expect(ComputedValue.isUninitialized(calls[1].prev)).toBe(false);
+    expect(calls[1].prev).toBe(2);
+    expect(calls[1].argCount).toBe(2);
   });
 
-  it('[C5] keeps previous value reference and epoch when recomputation yields an equal value', () => {
-    const a = new WritableValue(1.2, { name: 'a' });
+  it('[C5] keeps previous value reference and revision when recomputation yields an equal value', () => {
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1.2, { name: 'a' });
     const floored = new ComputedValue(
+      context,
       (reader) => ({ v: Math.floor(a.read(reader)) }),
       {
         name: 'floored',
@@ -136,24 +140,25 @@ describe('ComputedValue (C)', () => {
 
     const firstObj = floored.get();
     expect(firstObj).toEqual({ v: 1 });
-    const changedEpoch = floored.getLastChangedEpoch();
+    const changedRev = floored.getLastChangedRevision();
 
     a.set(1.9);
 
     expect(floored.get()).toBe(firstObj);
-    expect(floored.getLastChangedEpoch()).toBe(changedEpoch);
+    expect(floored.getLastChangedRevision().equals(changedRev)).toBe(true);
 
     a.set(2.3);
 
     expect(floored.get()).toEqual({ v: 2 });
-    expect(floored.getLastChangedEpoch()).toBeGreaterThan(changedEpoch);
+    expect(floored.getLastChangedRevision().compareTo(changedRev)).toBe(1);
   });
 
   it('[C5] never invokes isEqual for the first computation', () => {
+    const context = new IncrementalContext();
     const isEqual = vi.fn((left: number, right: number) => left === right);
 
-    const a = new WritableValue(1, { name: 'a' });
-    const b = new ComputedValue((reader) => a.read(reader) * 2, { name: 'b', isEqual });
+    const a = new WritableValue(context, 1, { name: 'a' });
+    const b = new ComputedValue(context, (reader) => a.read(reader) * 2, { name: 'b', isEqual });
 
     expect(b.get()).toBe(2);
     expect(isEqual).not.toHaveBeenCalled();
@@ -169,10 +174,13 @@ describe('ComputedValue (C)', () => {
   });
 
   it('[C6] stops propagation early in chains when an intermediate value does not change', () => {
-    const a = new WritableValue(1.2, { name: 'a' });
-    const floored = new ComputedValue((reader) => Math.floor(a.read(reader)), { name: 'floored' });
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1.2, { name: 'a' });
+    const floored = new ComputedValue(context, (reader) => Math.floor(a.read(reader)), {
+      name: 'floored',
+    });
     const tens = vi.fn((reader: IReader) => floored.read(reader) * 10);
-    const derivation = new ComputedValue(tens, { name: 'tens' });
+    const derivation = new ComputedValue(context, tens, { name: 'tens' });
 
     expect(derivation.get()).toBe(10);
     expect(tens).toHaveBeenCalledTimes(1);
@@ -187,15 +195,16 @@ describe('ComputedValue (C)', () => {
   });
 
   it('[C7] isActivelyListening() is true exactly when something is listening downstream', () => {
-    const a = new WritableValue(1, { name: 'a' });
-    const c = new ComputedValue((reader) => a.read(reader), { name: 'c' });
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1, { name: 'a' });
+    const c = new ComputedValue(context, (reader) => a.read(reader), { name: 'c' });
 
     expect(c.isActivelyListening()).toBe(false);
 
     c.get();
     expect(c.isActivelyListening()).toBe(false);
 
-    const sub = Reaction.autorun((reader) => {
+    const sub = new Autorun(context, (reader) => {
       c.read(reader);
     });
     expect(c.isActivelyListening()).toBe(true);
@@ -204,14 +213,16 @@ describe('ComputedValue (C)', () => {
     expect(c.isActivelyListening()).toBe(false);
   });
 
-  it('supports map, flatten, and ConstantValue combinators', () => {
-    const left = new WritableValue(10);
+  it('supports map, flatten, and context-free ConstantValue combinators', () => {
+    const context = new IncrementalContext();
+    const left = new WritableValue(context, 10);
     const right = new ConstantValue(20, 'twenty');
-    const active = new WritableValue<IIncrementalValue<number>>(left);
+    const active = new WritableValue<IIncrementalValue<number>>(context, left);
 
     const flattened = active.flatten();
     const mapped = flattened.map((value) => value + 5);
 
+    expect(mapped.getContext()).toBe(context);
     expect(mapped.get()).toBe(15);
 
     left.set(12);
@@ -220,5 +231,13 @@ describe('ComputedValue (C)', () => {
     active.set(right);
     expect(mapped.get()).toBe(25);
     expect(right.getName()).toBe('twenty');
+    expect(right.getContext()).toBeUndefined();
+
+    const mappedConst = right.map((v) => v * 2);
+    expect(ConstantValue.is(mappedConst)).toBe(true);
+    expect(mappedConst.get()).toBe(40);
+
+    const wrappedConst = new ConstantValue<IIncrementalValue<number>>(left);
+    expect(wrappedConst.flatten()).toBe(left);
   });
 });

@@ -1,18 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import { haveParentsChanged } from '../src/helpers.js';
 import {
+  Autorun,
   ComputedValue,
+  IncrementalContext,
   Reaction,
   RESET_VALUE,
-  Transaction,
   WritableValue,
 } from '../src/index.js';
 
 describe('ComputedValue error handling (CE)', () => {
   it('[CE1] caches thrown values until a parent changes', () => {
+    const context = new IncrementalContext();
     let numComputations = 0;
-    const a = new WritableValue(1);
-    const b = new ComputedValue((reader) => {
+    const a = new WritableValue(context, 1);
+    const b = new ComputedValue(context, (reader) => {
       numComputations++;
       if (a.read(reader) === 2) {
         throw new Error('test');
@@ -39,9 +41,10 @@ describe('ComputedValue error handling (CE)', () => {
   });
 
   it('[CE1] caches a throw from the very first computation too', () => {
+    const context = new IncrementalContext();
     let numComputations = 0;
-    const a = new WritableValue(1);
-    const b = new ComputedValue((reader) => {
+    const a = new WritableValue(context, 1);
+    const b = new ComputedValue(context, (reader) => {
       numComputations++;
       if (a.read(reader) === 1) {
         throw new Error('test');
@@ -54,7 +57,7 @@ describe('ComputedValue error handling (CE)', () => {
     expect(() => b.get()).toThrow('test');
     expect(numComputations).toBe(1);
 
-    new WritableValue(0).set(1);
+    new WritableValue(context, 0).set(1);
     expect(() => b.get()).toThrow('test');
     expect(numComputations).toBe(1);
 
@@ -64,9 +67,10 @@ describe('ComputedValue error handling (CE)', () => {
   });
 
   it('[CE2] entering the error state notifies reactions, but consecutive errors do not', () => {
-    const a = new WritableValue(1);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1);
     let numComputations = 0;
-    const b = new ComputedValue((reader) => {
+    const b = new ComputedValue(context, (reader) => {
       numComputations++;
       if (a.read(reader) % 2 === 0) {
         throw new Error('test');
@@ -75,7 +79,7 @@ describe('ComputedValue error handling (CE)', () => {
     });
 
     let numReactions = 0;
-    const sub = Reaction.autorun((reader) => {
+    const sub = new Autorun(context, (reader) => {
       try {
         b.read(reader);
       } catch {
@@ -102,11 +106,17 @@ describe('ComputedValue error handling (CE)', () => {
     sub.dispose();
   });
 
-  it('[CE3] discards previous value on error so recovery receives UNINITIALIZED', () => {
-    const a = new WritableValue(1);
+  it('[CE3] discards previous value on error so recovery receives UNINITIALIZED and RESET_VALUE diffs', () => {
+    const context = new IncrementalContext();
+    const a = new WritableValue<number, number>(context, 1, {
+      historyLength: 8,
+      computeDiff: (prev, next) => next - prev,
+    });
     const previousValues: unknown[] = [];
-    const b = new ComputedValue((reader, prev) => {
+    const seenDiffs: Array<number[] | RESET_VALUE> = [];
+    const b = new ComputedValue(context, (reader, prev) => {
       previousValues.push(prev);
+      seenDiffs.push(a.readDiff(reader));
       if (a.read(reader) === 2) {
         throw new Error('test');
       }
@@ -123,11 +133,14 @@ describe('ComputedValue error handling (CE)', () => {
 
     expect(previousValues.map(ComputedValue.isUninitialized)).toEqual([true, false, true]);
     expect(previousValues[1]).toBe(1);
+    expect(seenDiffs).toEqual([RESET_VALUE, [1], RESET_VALUE]);
   });
 
   it('[CE4] clears the history buffer when an error is thrown', () => {
-    const a = new WritableValue(1);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1);
     const b = new ComputedValue<number, number>(
+      context,
       (reader) => {
         if (a.read(reader) === 5) {
           throw new Error('test');
@@ -141,35 +154,37 @@ describe('ComputedValue error handling (CE)', () => {
     );
 
     expect(b.get()).toBe(1);
-    const startEpoch = Transaction.getCurrentEpoch();
+    const startRev = context.getRevision();
 
     a.set(2);
     expect(b.get()).toBe(2);
-    expect(b.getDiffSince(startEpoch)).toEqual([1]);
+    expect(b.getDiffSince(startRev)).toEqual([1]);
 
     a.set(4);
     expect(b.get()).toBe(4);
-    expect(b.getDiffSince(startEpoch)).toEqual([1, 2]);
+    expect(b.getDiffSince(startRev)).toEqual([1, 2]);
 
     a.set(5);
     expect(() => b.get()).toThrow('test');
-    expect(b.getDiffSince(startEpoch)).toEqual(RESET_VALUE);
-    const errorEpoch = Transaction.getCurrentEpoch();
+    expect(b.getDiffSince(startRev)).toEqual(RESET_VALUE);
+    const errorRev = context.getRevision();
 
     a.set(6);
     expect(b.get()).toBe(6);
-    expect(b.getDiffSince(errorEpoch)).toEqual(RESET_VALUE);
-    expect(b.getDiffSince(errorEpoch + 1)).toEqual([]);
+    const recoveryRev = context.getRevision();
+    expect(b.getDiffSince(errorRev)).toEqual(RESET_VALUE);
+    expect(b.getDiffSince(recoveryRev)).toEqual([]);
 
     a.set(7);
     expect(b.get()).toBe(7);
-    expect(b.getDiffSince(errorEpoch)).toEqual(RESET_VALUE);
-    expect(b.getDiffSince(errorEpoch + 1)).toEqual([1]);
+    expect(b.getDiffSince(errorRev)).toEqual(RESET_VALUE);
+    expect(b.getDiffSince(recoveryRev)).toEqual([1]);
   });
 
   it('[CE5] haveParentsChanged does not throw if a parent is throwing', () => {
-    const a = new WritableValue(1);
-    const reaction = new Reaction((reader) => {
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1);
+    const reaction = new Reaction(context, (reader) => {
       a.read(reader);
       throw new Error('test');
     });
@@ -189,8 +204,9 @@ describe('ComputedValue error handling (CE)', () => {
 
 describe('reactions that throw (CE6)', () => {
   it('[CE6] does not roll back a WritableValue write', () => {
-    const a = new WritableValue(1);
-    const sub = Reaction.autorun((reader) => {
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1);
+    const sub = new Autorun(context, (reader) => {
       if (a.read(reader) === 2) {
         throw new Error('test');
       }
@@ -202,17 +218,18 @@ describe('reactions that throw (CE6)', () => {
   });
 
   it('[CE6] does not roll back a committed transaction when a reaction throws on commit', () => {
-    const a = new WritableValue(1);
-    const b = new WritableValue(2);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1);
+    const b = new WritableValue(context, 2);
 
-    const sub = Reaction.autorun((reader) => {
+    const sub = new Autorun(context, (reader) => {
       if (a.read(reader) + b.read(reader) === 4) {
         throw new Error('test');
       }
     });
 
     expect(() => {
-      const tx = new Transaction();
+      const tx = context.beginTransaction();
       try {
         a.set(3);
         b.set(1);

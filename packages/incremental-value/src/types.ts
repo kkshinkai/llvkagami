@@ -2,7 +2,7 @@ import type { Event } from '@llvkagami/event';
 import type { DisposableStore, IDisposable } from '@llvkagami/lifecycle';
 import type { ArraySet } from './array-set.js';
 import type { RESET_VALUE } from './constants.js';
-import type { DebugNameSource, DebugOwner } from './debug-name.js';
+import type { IncrementalContext, Revision } from './incremental-context.js';
 
 /**
  * Value-object contract consulted by default change detection when strict (`===`) and `Object.is`
@@ -25,16 +25,8 @@ export type EqualityComparer<T> = (a: T, b: T) => boolean;
  *
  * Return {@link RESET_VALUE} when no compact diff can represent the transition; doing so clears the
  * value's history buffer so downstream incremental consumers rebuild cleanly from scratch.
- *
- * For a `WritableValue`, `lastComputedEpoch` is the epoch when `previousValue` was set. For a
- * `ComputedValue`, `lastComputedEpoch` is the epoch at which `previousValue` was last verified.
  */
-export type ComputeDiff<T, TDiff> = (
-  previousValue: T,
-  nextValue: T,
-  lastComputedEpoch: number,
-  currentEpoch: number
-) => TDiff | RESET_VALUE;
+export type ComputeDiff<T, TDiff> = (previousValue: T, nextValue: T) => TDiff | RESET_VALUE;
 
 /**
  * Pairs a newly computed value with an incremental diff produced alongside it inside a
@@ -47,6 +39,7 @@ export type ComputeDiff<T, TDiff> = (
  * @example
  * ```ts
  * const doubled = new ComputedValue<number, number>(
+ *   context,
  *   (reader, previous) => {
  *     const next = count.read(reader) * 2;
  *     if (ComputedValue.isUninitialized(previous)) {
@@ -76,12 +69,16 @@ export class WithDiff<T, TDiff> {
 }
 
 /**
- * Scoped dependency tracker passed into `ComputedValue` and `Reaction` callbacks.
+ * Scoped dependency tracker passed into `ComputedValue`, `Autorun`, and `Reaction` callbacks.
  *
  * Ownership and lifetime contract:
  * - A reader is valid **only** for the synchronous duration of the callback invocation that
  *   received it. Calling any method on an expired reader throws an `Error`.
- * - Pass `reader` down helper or model query methods (`model.getZoom(reader)`) to subscribe the
+ * - A reader is bound to the {@link IncrementalContext} of its owning computation or reaction.
+ *   Reading a stateful value belonging to a different `IncrementalContext` throws immediately
+ *   before evaluating or attaching edges. Context-free {@link ConstantValue} instances may be read
+ *   from any reader.
+ * - Pass `reader` down helper or model query methods (`model.readZoom(reader)`) to subscribe the
  *   enclosing computation or reaction to every value read along that call path.
  * - Pass `undefined` (or call `value.get()`) when reading a value intentionally without recording
  *   a dependency.
@@ -95,23 +92,28 @@ export interface IReader {
 
   /**
    * Brings `value` up to date, registers it as a dependency of the active computation or reaction,
-   * and returns all diffs recorded since `epoch` (or {@link RESET_VALUE} if history is unavailable).
+   * and returns all diffs recorded since the enclosing computation or reaction last evaluated (or
+   * {@link RESET_VALUE} on initial execution or when contiguous history is unavailable).
    */
-  readDiffSince<T, TDiff>(
-    value: IIncrementalValueWithDiff<T, TDiff>,
-    epoch: number
-  ): RESET_VALUE | TDiff[];
+  readDiff<T, TDiff>(value: IIncrementalValueWithDiff<T, TDiff>): RESET_VALUE | TDiff[];
 
   /**
-   * Arms one-shot diagnostic logging for the **next** execution of the current `ComputedValue` or
-   * `Reaction`. On that next run, logs the tree of ancestor values whose epochs advanced.
+   * Brings `value` up to date, registers it as a dependency of the active computation or reaction,
+   * and returns `true` if `value` changed since the enclosing computation or reaction last
+   * evaluated (including on initial execution).
+   */
+  hasChanged(value: IIncrementalValueWithDiff<any, any>): boolean;
+
+  /**
+   * Arms one-shot diagnostic logging for the **next** execution of the current `ComputedValue`,
+   * `Autorun`, or `Reaction`. On that next run, logs the tree of ancestor values that changed.
    */
   traceChanges(): void;
 }
 
 /**
- * Extended reader passed into `Reaction` callbacks with per-run `DisposableStore` management and
- * synchronous self-disposal support (modeled after VS Code `IReaderWithStore` and
+ * Extended reader passed into `Autorun` and `Reaction` callbacks with per-run `DisposableStore`
+ * management and synchronous self-disposal support (modeled after VS Code `IReaderWithStore` and
  * `IReaderWithDispose`).
  */
 export interface IReactionReader extends IReader {
@@ -129,8 +131,8 @@ export interface IReactionReader extends IReader {
   getDelayedStore(): DisposableStore;
 
   /**
-   * Permanently disposes the enclosing `Reaction`. Safe to call synchronously during the very
-   * first execution of `Reaction.autorun`.
+   * Permanently disposes the enclosing `Autorun` or `Reaction`. Safe to call synchronously during
+   * the initial execution of `new Autorun(...)`.
    */
   disposeReaction(): void;
 }
@@ -143,25 +145,10 @@ export interface IReactionReader extends IReader {
  */
 export interface IIncrementalValueWithDiff<T, TDiff = unknown> {
   /**
-   * Event fired after this value transitions to a new distinct value.
-   *
-   * Backed lazily by an `@llvkagami/event` `Emitter<T>` that attaches an internal reaction only
-   * while at least one listener is subscribed, allocating nothing when unused. Aborted transactions
-   * that restore the value back to its pre-transaction state do not emit a spurious event.
+   * Returns the owning {@link IncrementalContext} for stateful values, or `undefined` for
+   * context-free {@link ConstantValue} instances.
    */
-  readonly onDidChange: Event<T>;
-
-  /**
-   * Creates an `Event<T>` sharing a single `Emitter<T>` across subscribers and optionally registers
-   * that `Emitter` into `store` (equivalent to VS Code `Event.fromObservable`).
-   */
-  toEvent(store?: DisposableStore): Event<T>;
-
-  /**
-   * Creates a lightweight `Event<void>` that attaches an independent reaction per listener without
-   * allocating a shared `Emitter` (equivalent to VS Code `Event.fromObservableLight`).
-   */
-  toEventLight(): Event<void>;
+  getContext(): IncrementalContext | undefined;
 
   /**
    * Diagnostic name of this value for debugging and change-trace logs.
@@ -180,28 +167,44 @@ export interface IIncrementalValueWithDiff<T, TDiff = unknown> {
   read(reader: IReader | undefined): T;
 
   /**
-   * Global epoch at which this value last changed to a non-equal value.
+   * Brings `this` up to date, registers `this` on `reader`, and returns the ordered diffs recorded
+   * since `reader`'s enclosing computation or reaction last evaluated (or {@link RESET_VALUE} if
+   * contiguous history is unavailable).
    */
-  getLastChangedEpoch(): number;
+  readDiff(reader: IReader): RESET_VALUE | TDiff[];
 
   /**
-   * Returns the ordered diffs recorded between `epoch` and the current state **without** capturing
-   * a dependency, or {@link RESET_VALUE} if contiguous history since `epoch` is unavailable.
-   */
-  getDiffSince(epoch: number): RESET_VALUE | TDiff[];
-
-  /**
-   * Returns the ordered diffs recorded between `epoch` and the current state, registering `this`
-   * on `reader` when `reader` is defined.
-   */
-  readDiffSince(reader: IReader | undefined, epoch: number): RESET_VALUE | TDiff[];
-
-  /**
-   * Keeps this value actively subscribed in the dependency graph until the returned `IDisposable`
-   * is disposed (registering it into `store` when provided).
+   * Returns the ordered diffs recorded between `revision` and the current state **without**
+   * capturing a dependency, or {@link RESET_VALUE} if contiguous history since `revision` is
+   * unavailable.
    *
-   * Keeping a `ComputedValue` or `FromEventValue` observed enables O(1) traversal-epoch cache
-   * checks and keeps upstream `Event` subscriptions connected across reads.
+   * Throws if `this` belongs to a different {@link IncrementalContext} than `revision`.
+   */
+  getDiffSince(revision: Revision): RESET_VALUE | TDiff[];
+
+  /**
+   * Creates an `Event<T>` sharing a single `Emitter<T>` across subscribers and optionally registers
+   * that `Emitter` and its backing subscription into `store` (equivalent to VS Code
+   * `Event.fromObservable`).
+   *
+   * Aborted transactions that restore the value back to its pre-transaction state do not emit a
+   * spurious event.
+   */
+  toEvent(store?: DisposableStore): Event<T>;
+
+  /**
+   * Creates a lightweight `Event<void>` that attaches an independent subscription per listener
+   * without allocating a shared `Emitter` (equivalent to VS Code `Event.fromObservableLight`).
+   */
+  toEventLight(): Event<void>;
+
+  /**
+   * Keeps this value actively observed in the dependency graph until the returned `IDisposable` is
+   * disposed (registering it into `store` when provided).
+   *
+   * Keeping a `ComputedValue` or `FromEventValue` observed enables O(1) traversal cache checks and
+   * keeps upstream `Event` subscriptions connected across reads without forcing eager recomputation
+   * on every write.
    */
   keepObserved(store?: DisposableStore): IDisposable;
 
@@ -215,13 +218,11 @@ export interface IIncrementalValueWithDiff<T, TDiff = unknown> {
   ): IDisposable;
 
   /**
-   * Derives a new `IIncrementalValue` by applying `project` whenever this value (or any additional
-   * value read through `reader`) changes.
+   * Derives a new single-source `IIncrementalValue` by applying `project` whenever this value
+   * changes, inheriting this value's {@link IncrementalContext} (or returning a new
+   * `ConstantValue` when called on a `ConstantValue`).
    */
-  map<TOut>(
-    project: (value: T, reader: IReader) => TOut,
-    options?: ValueOptions<TOut>
-  ): IIncrementalValue<TOut>;
+  map<TOut>(project: (value: T) => TOut, options?: ValueOptions<TOut>): IIncrementalValue<TOut>;
 
   /**
    * Unwraps a nested `IIncrementalValue<IIncrementalValue<TInner>>` into a flat
@@ -246,6 +247,11 @@ export interface IWritableIncrementalValue<T, TDiff = unknown>
   extends IIncrementalValueWithDiff<T, TDiff>
 {
   /**
+   * Owning {@link IncrementalContext} of this writable value.
+   */
+  getContext(): IncrementalContext;
+
+  /**
    * Updates the stored value if `value` is not equal to the current value; returns the resulting
    * stored value (retaining the existing reference when equal).
    */
@@ -262,14 +268,9 @@ export interface IWritableIncrementalValue<T, TDiff = unknown>
  */
 export interface ValueOptions<T, TDiff = unknown> {
   /**
-   * Owning object instance used to derive `OwnerClass.fieldName` debug names lazily.
+   * Optional diagnostic name used in debugging and `reader.traceChanges()` output.
    */
-  readonly owner?: DebugOwner;
-
-  /**
-   * Explicit diagnostic name or lazy name callback.
-   */
-  readonly name?: DebugNameSource;
+  readonly name?: string;
 
   /**
    * Maximum number of sequential diffs retained in the circular history buffer.
@@ -308,28 +309,29 @@ export interface FromEventValueOptions<T, TEvent, TDiff = unknown> extends Value
 }
 
 /**
- * Strategy object controlling when a scheduled {@link Reaction} executes.
+ * Strategy object controlling when a scheduled {@link Autorun} or {@link Reaction} executes.
  *
- * When omitted on a `Reaction`, scheduled reactions run synchronously during flush. Supplying a
- * custom `IScheduler` (such as {@link EventScheduler}) decouples scheduling from execution, e.g. to
- * coalesce work into `requestAnimationFrame` or a microtask.
+ * When omitted, scheduled effects run synchronously during flush. Supplying a custom `IScheduler`
+ * (such as {@link EventScheduler}) decouples scheduling from execution, e.g. to coalesce work into
+ * `requestAnimationFrame` or a microtask.
  */
 export interface IScheduler {
   schedule(execute: () => void): void;
 }
 
 /**
- * Configuration options for {@link Reaction} and {@link Reaction.autorun}.
+ * Configuration options for {@link Autorun} and {@link Reaction}.
  */
 export interface ReactionOptions {
-  readonly owner?: DebugOwner;
-  readonly name?: DebugNameSource;
-  readonly scheduler?: IScheduler;
+  /**
+   * Optional diagnostic name used in debugging and `reader.traceChanges()` output.
+   */
+  readonly name?: string;
 
   /**
-   * Optional `DisposableStore` to register the created `Reaction` into immediately.
+   * Optional custom scheduler overriding synchronous flush execution.
    */
-  readonly store?: DisposableStore;
+  readonly scheduler?: IScheduler;
 }
 
 /**
@@ -344,7 +346,7 @@ export interface StartReactionOptions {
 }
 
 /**
- * Scope handle returned by {@link Transaction.joinOrBegin}.
+ * Scope handle returned by {@link IncrementalContext.joinOrBeginTransaction}.
  *
  * Exposes `commit()` and `dispose()` without independent `abort()`, because a joined scope shares
  * its enclosing transaction's rollback baseline.
@@ -358,10 +360,11 @@ export interface ITransactionScope extends IDisposable {
  * @internal
  */
 export interface GraphParentNode<T = any, TDiff = any> {
+  readonly _context: IncrementalContext;
   readonly _children: ArraySet<GraphChildNode>;
   readonly _isComputedNode: boolean;
   getName(): string;
-  getLastChangedEpoch(): number;
+  _getLastChangedEpoch(): number;
   _evaluateWithoutCapture(ignoreErrors?: boolean): T;
   _getDiffSinceWithoutCapture(epoch: number): RESET_VALUE | TDiff[];
   _notifyFirstChildAdded(): void;
@@ -372,10 +375,11 @@ export interface GraphParentNode<T = any, TDiff = any> {
  * @internal
  */
 export interface GraphChildNode {
+  readonly _context: IncrementalContext;
   _lastTraversedEpoch: number;
-  readonly _parentSet: ArraySet<GraphParentNode>;
+  readonly _isAttaching?: boolean;
   readonly _parents: GraphParentNode[];
-  readonly _parentEpochs: number[];
+  _parentEpochs: number | number[];
   readonly _isEffectNode: boolean;
   _debugAncestorEpochs: Map<GraphParentNode, number> | null;
   getName(): string;

@@ -1,10 +1,9 @@
 import type { IDisposable } from '@llvkagami/lifecycle';
 import { AbstractIncrementalValue } from './abstract-incremental-value.js';
 import { EMPTY_ARRAY, RESET_VALUE } from './constants.js';
-import { DebugNameData } from './debug-name.js';
 import { equals } from './helpers.js';
 import { HistoryBuffer } from './history-buffer.js';
-import { advanceGlobalEpoch, getGlobalEpoch, valueDidChange } from './transaction.js';
+import type { IncrementalContext } from './incremental-context.js';
 import type {
   ComputeDiff,
   EqualityComparer,
@@ -14,18 +13,20 @@ import type {
 } from './types.js';
 
 /**
- * Mutable incremental value cell whose writes advance the global epoch, optionally record sequential
- * diffs in a bounded history buffer, participate in `Transaction` rollback, and notify downstream
- * reactions.
+ * Mutable incremental value cell bound to an {@link IncrementalContext} whose writes advance that
+ * context's revision clock, optionally record sequential diffs in a bounded history buffer,
+ * participate in `Transaction` rollback, and notify downstream reactions.
  *
  * Equality and no-op semantics:
  * - Setting a value equal to the current value (via `options?.isEqual`, else `===`, `Object.is`, or
- *   `current.equals(next)`) is a complete no-op: the existing object reference is kept, the global
- *   epoch does not advance, no history entry is recorded, and no downstream reaction is scheduled.
+ *   `current.equals(next)`) is a complete no-op: the existing object reference is kept, the context
+ *   revision does not advance, no history entry is recorded, and no downstream reaction is
+ *   scheduled.
  *
  * @example
  * ```ts
- * const count = new WritableValue(0, {
+ * const context = new IncrementalContext();
+ * const count = new WritableValue<number, number>(context, 0, {
  *   name: 'count',
  *   historyLength: 16,
  *   computeDiff: (prev, next) => next - prev,
@@ -49,18 +50,22 @@ export class WritableValue<T, TDiff = unknown>
   /** @internal */
   public readonly _isComputedNode = false as const;
 
-  private readonly _debugNameData: DebugNameData;
+  private readonly _name: string;
   private readonly _isEqual: EqualityComparer<T>;
   private readonly _computeDiff: ComputeDiff<T, TDiff> | undefined;
   private readonly _historyBuffer: HistoryBuffer<TDiff> | undefined;
   protected _current: T;
   private _lastChangedEpoch: number;
 
-  public constructor(initialValue: T, options?: ValueOptions<T, TDiff>) {
-    super();
-    this._debugNameData = new DebugNameData(options?.owner, options?.name, undefined);
+  public constructor(
+    context: IncrementalContext,
+    initialValue: T,
+    options?: ValueOptions<T, TDiff>
+  ) {
+    super(context);
+    this._name = options?.name || 'WritableValue';
     this._current = initialValue;
-    this._lastChangedEpoch = getGlobalEpoch();
+    this._lastChangedEpoch = context._epoch;
     this._isEqual = options?.isEqual ?? equals;
     if (options?.historyLength) {
       this._historyBuffer = new HistoryBuffer<TDiff>(options.historyLength);
@@ -69,19 +74,11 @@ export class WritableValue<T, TDiff = unknown>
   }
 
   public getName(): string {
-    return this._debugNameData.getName(this, 'WritableValue');
+    return this._name;
   }
 
   public get(): T {
     return this._current;
-  }
-
-  public getLastChangedEpoch(): number {
-    return this._lastChangedEpoch;
-  }
-
-  public getDiffSince(epoch: number): RESET_VALUE | TDiff[] {
-    return this._getDiffSinceWithoutCapture(epoch);
   }
 
   public set(value: T, diff?: TDiff): T {
@@ -89,7 +86,7 @@ export class WritableValue<T, TDiff = unknown>
       return this._current;
     }
 
-    // Run user `computeDiff` before advancing the global epoch so any dependent `ComputedValue` it
+    // Run user `computeDiff` before advancing the context epoch so any dependent `ComputedValue` it
     // reads is checked at the pre-write epoch rather than prematurely stamped at the new epoch.
     let historyDiff: TDiff | RESET_VALUE | undefined;
     if (this._historyBuffer !== undefined) {
@@ -97,17 +94,11 @@ export class WritableValue<T, TDiff = unknown>
         diff !== undefined
           ? diff
           : this._computeDiff !== undefined
-            ? this._computeDiff(
-                this._current,
-                value,
-                this._lastChangedEpoch,
-                getGlobalEpoch() + 1
-              )
+            ? this._computeDiff(this._current, value)
             : RESET_VALUE;
     }
 
-    advanceGlobalEpoch();
-    const epoch = getGlobalEpoch();
+    const epoch = this._context._advanceEpoch();
 
     if (this._historyBuffer !== undefined) {
       this._historyBuffer.pushEntry(this._lastChangedEpoch, epoch, historyDiff);
@@ -117,13 +108,18 @@ export class WritableValue<T, TDiff = unknown>
     const oldValue = this._current;
     this._setValue(value);
 
-    valueDidChange(this, oldValue);
+    this._context._valueDidChange(this, oldValue);
 
     return value;
   }
 
   public update(updater: (current: T) => T): T {
     return this.set(updater(this._current));
+  }
+
+  /** @internal */
+  public _getLastChangedEpoch(): number {
+    return this._lastChangedEpoch;
   }
 
   /** @internal */
@@ -171,6 +167,14 @@ export class DisposableWritableValue<T extends IDisposable | undefined, TDiff = 
   implements IDisposable
 {
   private _isDisposed = false;
+
+  public constructor(
+    context: IncrementalContext,
+    initialValue: T,
+    options?: ValueOptions<T, TDiff>
+  ) {
+    super(context, initialValue, options);
+  }
 
   public dispose(): void {
     if (this._isDisposed) {

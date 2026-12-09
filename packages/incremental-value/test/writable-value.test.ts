@@ -1,72 +1,82 @@
 import type { IDisposable } from '@llvkagami/lifecycle';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  Autorun,
   ComputedValue,
   DisposableWritableValue,
-  Reaction,
-  Transaction,
+  IncrementalContext,
   WritableValue,
 } from '../src/index.js';
 
-describe('the epoch clock (EP)', () => {
-  it('[EP1] is shared by all WritableValues', () => {
-    const startEpoch = Transaction.getCurrentEpoch();
-    const a = new WritableValue(1, { name: 'a' });
-    const b = new WritableValue(1, { name: 'b' });
+describe('the revision clock (EP)', () => {
+  it('[EP1] is shared by all WritableValues within the same IncrementalContext', () => {
+    const context = new IncrementalContext();
+    const startRev = context.getRevision();
+    const a = new WritableValue(context, 1, { name: 'a' });
+    const b = new WritableValue(context, 1, { name: 'b' });
 
     a.set(2);
-    expect(Transaction.getCurrentEpoch()).toBe(startEpoch + 1);
+    const rev1 = context.getRevision();
+    expect(rev1.compareTo(startRev)).toBe(1);
+    expect(context._epoch - startRev._epoch).toBe(1);
 
     b.set(2);
-    expect(Transaction.getCurrentEpoch()).toBe(startEpoch + 2);
+    const rev2 = context.getRevision();
+    expect(rev2.compareTo(rev1)).toBe(1);
+    expect(context._epoch - startRev._epoch).toBe(2);
   });
 
   it('[EP2] does not advance when values are created', () => {
-    const startEpoch = Transaction.getCurrentEpoch();
-    new WritableValue(3, { name: 'a' });
-    new ComputedValue(() => 1, { name: 'c' });
-    expect(Transaction.getCurrentEpoch()).toBe(startEpoch);
+    const context = new IncrementalContext();
+    const startRev = context.getRevision();
+    new WritableValue(context, 3, { name: 'a' });
+    new ComputedValue(context, () => 1, { name: 'c' });
+    expect(context.getRevision().equals(startRev)).toBe(true);
   });
 
   it('[EP3] advances by exactly one when a WritableValue is set to a new value', () => {
-    const startEpoch = Transaction.getCurrentEpoch();
-    const a = new WritableValue(3, { name: 'a' });
+    const context = new IncrementalContext();
+    const startEpoch = context._epoch;
+    const a = new WritableValue(context, 3, { name: 'a' });
     a.set(4);
-    expect(Transaction.getCurrentEpoch()).toBe(startEpoch + 1);
+    expect(context._epoch).toBe(startEpoch + 1);
   });
 
   it('[EP4] does not advance when a WritableValue is set to an equal value', () => {
-    const a = new WritableValue(3, { name: 'a' });
-    const startEpoch = Transaction.getCurrentEpoch();
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 3, { name: 'a' });
+    const startRev = context.getRevision();
     a.set(3);
-    expect(Transaction.getCurrentEpoch()).toBe(startEpoch);
+    expect(context.getRevision().equals(startRev)).toBe(true);
   });
 
-  it('[EP5] records lastChangedEpoch when the value changes', () => {
-    const a = new WritableValue(1, { name: 'a' });
+  it('[EP5] records getLastChangedRevision() when the value changes', () => {
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1, { name: 'a' });
 
     a.set(2);
-    const changedEpoch = Transaction.getCurrentEpoch();
-    expect(a.getLastChangedEpoch()).toBe(changedEpoch);
+    const changedRev = context.getRevision();
+    expect(a.getLastChangedRevision().equals(changedRev)).toBe(true);
 
-    const b = new WritableValue(1, { name: 'b' });
+    const b = new WritableValue(context, 1, { name: 'b' });
     b.set(2);
-    expect(a.getLastChangedEpoch()).toBe(changedEpoch);
+    expect(a.getLastChangedRevision().equals(changedRev)).toBe(true);
   });
 });
 
 describe('equality (EQ)', () => {
   it('[EQ1] treats === and Object.is values as equal by default', () => {
+    const context = new IncrementalContext();
     const value = { hello: true };
-    const a = new WritableValue(value, { name: 'a' });
-    const startEpoch = Transaction.getCurrentEpoch();
+    const a = new WritableValue(context, value, { name: 'a' });
+    const startRev = context.getRevision();
 
     a.set(value);
-    expect(Transaction.getCurrentEpoch()).toBe(startEpoch);
+    expect(context.getRevision().equals(startRev)).toBe(true);
 
-    const n = new WritableValue(NaN, { name: 'n' });
+    const n = new WritableValue(context, NaN, { name: 'n' });
     n.set(NaN);
-    expect(Transaction.getCurrentEpoch()).toBe(startEpoch);
+    expect(context.getRevision().equals(startRev)).toBe(true);
   });
 
   it('[EQ1] consults the previous value equals method by default', () => {
@@ -80,8 +90,9 @@ describe('equality (EQ)', () => {
       }
     }
 
+    const context = new IncrementalContext();
     const original = new Box(1);
-    const a = new WritableValue(original, { name: 'a' });
+    const a = new WritableValue(context, original, { name: 'a' });
 
     a.set(new Box(1));
     expect(a.get()).toBe(original);
@@ -92,24 +103,26 @@ describe('equality (EQ)', () => {
   });
 
   it('[EQ2] does not consult the new value equals method', () => {
+    const context = new IncrementalContext();
     const oldValue: { readonly x: number; equals?: () => boolean } = { x: 1 };
     const newValue = { x: 1, equals: () => true };
 
-    const a = new WritableValue(oldValue, { name: 'a' });
+    const a = new WritableValue(context, oldValue, { name: 'a' });
     a.set(newValue);
 
     expect(a.get()).toBe(newValue);
   });
 
   it('[EQ3] uses custom isEqual instead of default equality when provided', () => {
+    const context = new IncrementalContext();
     const foo = { hello: true };
     const bar = { hello: true };
 
-    const a = new WritableValue(foo, { name: 'a' });
+    const a = new WritableValue(context, foo, { name: 'a' });
     a.set(bar);
     expect(a.get()).toBe(bar);
 
-    const b = new WritableValue(foo, {
+    const b = new WritableValue(context, foo, {
       name: 'b',
       isEqual: (left, right) => left.hello === right.hello,
     });
@@ -118,8 +131,9 @@ describe('equality (EQ)', () => {
   });
 
   it('[EQ4] makes setting an equal value a complete no-op', () => {
+    const context = new IncrementalContext();
     const initial = { x: 1 };
-    const a = new WritableValue<typeof initial, string>(initial, {
+    const a = new WritableValue<typeof initial, string>(context, initial, {
       name: 'a',
       isEqual: (left, right) => left.x === right.x,
       historyLength: 5,
@@ -129,18 +143,18 @@ describe('equality (EQ)', () => {
     const effect = vi.fn((reader) => {
       a.read(reader);
     });
-    const sub = Reaction.autorun(effect, { name: 'r' });
+    const sub = new Autorun(context, effect, { name: 'r' });
     expect(effect).toHaveBeenCalledTimes(1);
 
-    const startEpoch = Transaction.getCurrentEpoch();
-    const lastChanged = a.getLastChangedEpoch();
+    const startRev = context.getRevision();
+    const lastChanged = a.getLastChangedRevision();
 
     a.set({ x: 1 });
 
-    expect(Transaction.getCurrentEpoch()).toBe(startEpoch);
-    expect(a.getLastChangedEpoch()).toBe(lastChanged);
+    expect(context.getRevision().equals(startRev)).toBe(true);
+    expect(a.getLastChangedRevision().equals(lastChanged)).toBe(true);
     expect(a.get()).toBe(initial);
-    expect(a.getDiffSince(startEpoch)).toEqual([]);
+    expect(a.getDiffSince(startRev)).toEqual([]);
     expect(effect).toHaveBeenCalledTimes(1);
 
     sub.dispose();
@@ -149,38 +163,44 @@ describe('equality (EQ)', () => {
 
 describe('WritableValue (A)', () => {
   it('[A1] contains initial data', () => {
-    const a = new WritableValue(1);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1);
     expect(a.get()).toBe(1);
+    expect(a.getContext()).toBe(context);
   });
 
   it('[A2] updates with set', () => {
-    const a = new WritableValue(1);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1);
     a.set(2);
     expect(a.get()).toBe(2);
   });
 
   it('[A3] set returns the value after the call', () => {
-    const a = new WritableValue(1);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1);
     expect(a.set(2)).toBe(2);
     expect(a.set(2)).toBe(2);
   });
 
   it('[A4] update(fn) sets the value to fn(currentValue)', () => {
-    const startEpoch = Transaction.getCurrentEpoch();
-    const a = new WritableValue(1);
+    const context = new IncrementalContext();
+    const startEpoch = context._epoch;
+    const a = new WritableValue(context, 1);
 
     a.update((value) => value + 1);
 
     expect(a.get()).toBe(2);
-    expect(Transaction.getCurrentEpoch()).toBe(startEpoch + 1);
+    expect(context._epoch).toBe(startEpoch + 1);
   });
 
   it('[A5] get() and read(undefined) return the value without capturing a dependency', () => {
-    const a = new WritableValue(1, { name: 'a' });
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1, { name: 'a' });
     const effect = vi.fn(() => {
       expect(a.get()).toBe(a.read(undefined));
     });
-    const sub = Reaction.autorun(effect, { name: 'r' });
+    const sub = new Autorun(context, effect, { name: 'r' });
 
     expect(effect).toHaveBeenCalledTimes(1);
 
@@ -191,13 +211,14 @@ describe('WritableValue (A)', () => {
   });
 
   it('[A6] instances are independent of each other', () => {
-    const a = new WritableValue(1, { name: 'a' });
-    const b = new WritableValue(10, { name: 'b' });
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1, { name: 'a' });
+    const b = new WritableValue(context, 10, { name: 'b' });
 
     a.set(2);
 
     expect(b.get()).toBe(10);
-    expect(b.getLastChangedEpoch()).toBeLessThan(a.getLastChangedEpoch());
+    expect(b.getLastChangedRevision().compareTo(a.getLastChangedRevision())).toBe(-1);
   });
 });
 
@@ -210,20 +231,18 @@ describe('DisposableWritableValue', () => {
       }
     }
 
+    const context = new IncrementalContext();
     const first = new Resource();
     const second = new Resource();
-    const cell = new DisposableWritableValue<Resource | undefined>(first);
+    const cell = new DisposableWritableValue<Resource | undefined>(context, first);
 
-    // Setting the exact same reference is a no-op and does not dispose it.
     cell.set(first);
     expect(first.disposedCount).toBe(0);
 
-    // Replacing with `second` disposes `first`.
     cell.set(second);
     expect(first.disposedCount).toBe(1);
     expect(second.disposedCount).toBe(0);
 
-    // Disposing the container disposes `second` once.
     cell.dispose();
     cell.dispose();
     expect(cell.isDisposed()).toBe(true);

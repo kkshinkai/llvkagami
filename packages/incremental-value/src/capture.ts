@@ -1,5 +1,5 @@
-import type { RESET_VALUE } from './constants.js';
-import { attach, detach, isGraphParentNode } from './helpers.js';
+import { EMPTY_ARRAY, GLOBAL_START_EPOCH, RESET_VALUE } from './constants.js';
+import { attach, detach, getParentEpoch, isGraphParentNode } from './helpers.js';
 import type {
   GraphChildNode,
   GraphParentNode,
@@ -7,24 +7,33 @@ import type {
   IReader,
 } from './types.js';
 
+// Scan short prefixes directly before spending an allocation on a membership Set.
+const LINEAR_SEARCH_LIMIT = 8;
+
 /**
- * Explicit single-execution dependency capture session passed as `IReader` to a `ComputedValue` or
- * `Reaction` callback.
+ * Explicit single-execution dependency capture tracker passed as `IReader` to a `ComputedValue`,
+ * `Autorun`, or `Reaction` callback.
  *
- * Reuses `child._parents` and `child._parentEpochs` in place without reallocating arrays, shrinks
- * them when fewer dependencies are read, detaches stale dependencies on `finish()`, and permanently
- * invalidates itself when the callback exits so escaped reader references fail fast.
+ * Reuses `child._parents`, inline/array `child._parentEpochs`, and existing reverse-edge
+ * subscriptions in O(1) with zero allocations while dependencies stay in first-read order,
+ * reconciles reordered or dropped dependencies on `finish()`, enforces `IncrementalContext`
+ * isolation before evaluating or attaching, and permanently invalidates itself when the callback
+ * exits so escaped reader references fail fast.
  *
  * @internal
  */
 export class CaptureSession implements IReader {
   protected readonly _child: GraphChildNode;
+  private readonly _baselineEpoch: number;
   private _offset = 0;
-  private _maybeRemoved: GraphParentNode[] | undefined = undefined;
+  private _duplicate: GraphParentNode | undefined = undefined;
+  private _displaced: GraphParentNode[] | undefined = undefined;
+  private _seen: Set<GraphParentNode> | undefined = undefined;
   private _isValid = true;
 
-  public constructor(child: GraphChildNode) {
+  public constructor(child: GraphChildNode, baselineEpoch = GLOBAL_START_EPOCH) {
     this._child = child;
+    this._baselineEpoch = baselineEpoch;
     if (child._debugAncestorEpochs !== null) {
       const previousAncestorEpochs = child._debugAncestorEpochs;
       child._debugAncestorEpochs = null;
@@ -33,7 +42,6 @@ export class CaptureSession implements IReader {
       }
       logChangedAncestors(child, previousAncestorEpochs);
     }
-    child._parentSet.clear();
   }
 
   public read<T>(value: IIncrementalValueWithDiff<T, any>): T {
@@ -41,6 +49,7 @@ export class CaptureSession implements IReader {
     if (!isGraphParentNode<T, any>(value)) {
       return value.get();
     }
+    this._ensureSameContext(value);
     try {
       return value._evaluateWithoutCapture(false);
     } finally {
@@ -50,17 +59,28 @@ export class CaptureSession implements IReader {
     }
   }
 
-  public readDiffSince<T, TDiff>(
-    value: IIncrementalValueWithDiff<T, TDiff>,
-    epoch: number
-  ): RESET_VALUE | TDiff[] {
+  public readDiff<T, TDiff>(value: IIncrementalValueWithDiff<T, TDiff>): RESET_VALUE | TDiff[] {
     this._ensureValid();
     if (!isGraphParentNode<T, TDiff>(value)) {
-      return value.getDiffSince(epoch);
+      return this._baselineEpoch === GLOBAL_START_EPOCH
+        ? RESET_VALUE
+        : (EMPTY_ARRAY as unknown as TDiff[]);
     }
+    this._ensureSameContext(value);
     value._evaluateWithoutCapture(true);
     this.captureParent(value);
-    return value._getDiffSinceWithoutCapture(epoch);
+    return value._getDiffSinceWithoutCapture(this._baselineEpoch);
+  }
+
+  public hasChanged(value: IIncrementalValueWithDiff<any, any>): boolean {
+    this._ensureValid();
+    if (!isGraphParentNode(value)) {
+      return this._baselineEpoch === GLOBAL_START_EPOCH;
+    }
+    this._ensureSameContext(value);
+    value._evaluateWithoutCapture(true);
+    this.captureParent(value);
+    return this._baselineEpoch < value._getLastChangedEpoch();
   }
 
   public traceChanges(): void {
@@ -69,52 +89,73 @@ export class CaptureSession implements IReader {
   }
 
   public captureParent(parent: GraphParentNode): void {
+    this._ensureSameContext(parent);
     const child = this._child;
-    if (child._parentSet.has(parent)) {
-      return;
-    }
+    const offset = this._offset;
+    const previous = child._parents[offset];
 
-    child._parentSet.add(parent);
-    if (child.isActivelyListening()) {
-      attach(parent, child);
-    }
-
-    if (this._offset < child._parents.length) {
-      const displaced = child._parents[this._offset];
-      if (displaced !== parent) {
-        if (this._maybeRemoved === undefined) {
-          this._maybeRemoved = [displaced];
-        } else {
-          this._maybeRemoved.push(displaced);
+    if (previous === parent && this._displaced === undefined && !child._isAttaching) {
+      this._seen?.add(parent);
+    } else {
+      if (this._isDuplicate(parent)) {
+        return;
+      }
+      if (child.isActivelyListening()) {
+        attach(parent, child);
+      }
+      if (previous !== parent) {
+        if (previous !== undefined) {
+          if (this._displaced === undefined) {
+            this._displaced = [previous];
+          } else {
+            this._displaced.push(previous);
+          }
         }
+        child._parents[offset] = parent;
       }
     }
 
-    child._parents[this._offset] = parent;
-    child._parentEpochs[this._offset] = parent.getLastChangedEpoch();
-    this._offset++;
+    const parentEpoch = parent._getLastChangedEpoch();
+    const epochs = child._parentEpochs;
+    if (typeof epochs === 'number') {
+      child._parentEpochs = offset === 0 ? parentEpoch : [epochs, parentEpoch];
+    } else {
+      epochs[offset] = parentEpoch;
+    }
+    this._offset = offset + 1;
   }
 
   public finish(): void {
     this._isValid = false;
     const child = this._child;
+    const parents = child._parents;
+    const offset = this._offset;
+    const displaced = this._displaced;
 
-    if (this._offset < child._parents.length) {
-      for (let i = this._offset, n = child._parents.length; i < n; i++) {
-        const removedCandidate = child._parents[i];
-        if (!child._parentSet.has(removedCandidate)) {
-          detach(removedCandidate, child);
+    // Until a slot is overwritten, the captured prefix and the unused suffix are disjoint.
+    // After a reorder, either list can contain a retained parent.
+    if (offset < parents.length) {
+      for (let i = offset; i < parents.length; i++) {
+        if (displaced === undefined || !this._hasCaptured(parents[i])) {
+          detach(parents[i], child);
         }
       }
-      child._parents.length = this._offset;
-      child._parentEpochs.length = this._offset;
+      parents.length = offset;
+      if (typeof child._parentEpochs === 'number') {
+        child._parentEpochs = GLOBAL_START_EPOCH;
+      } else {
+        child._parentEpochs.length = offset;
+      }
     }
 
-    if (this._maybeRemoved !== undefined) {
-      for (let i = 0, n = this._maybeRemoved.length; i < n; i++) {
-        const removedCandidate = this._maybeRemoved[i];
-        if (!child._parentSet.has(removedCandidate)) {
-          detach(removedCandidate, child);
+    if (displaced !== undefined) {
+      // A stop/detach during capture only saw the current slots; a displaced parent may still
+      // hold `child` even if it was read again later after `child` stopped listening.
+      const active = child.isActivelyListening();
+      for (let i = 0; i < displaced.length; i++) {
+        const parent = displaced[i];
+        if (!active || !this._hasCaptured(parent)) {
+          detach(parent, child);
         }
       }
     }
@@ -129,6 +170,53 @@ export class CaptureSession implements IReader {
       throw new Error('The reader object cannot be used outside its compute or reaction function');
     }
   }
+
+  protected _ensureSameContext(parent: GraphParentNode): void {
+    if (parent._context !== this._child._context) {
+      throw new Error(
+        `Cannot read '${parent.getName()}' from a different IncrementalContext than '${this._child.getName()}'`
+      );
+    }
+  }
+
+  private _hasCaptured(parent: GraphParentNode): boolean {
+    if (this._seen !== undefined) {
+      return this._seen.has(parent);
+    }
+    const parents = this._child._parents;
+    for (let i = 0; i < this._offset; i++) {
+      if (parents[i] === parent) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private _isDuplicate(parent: GraphParentNode): boolean {
+    const parents = this._child._parents;
+    const offset = this._offset;
+    if (this._duplicate === parent || (offset > 0 && parents[offset - 1] === parent)) {
+      return true;
+    }
+
+    if (this._seen === undefined) {
+      if (
+        (offset < LINEAR_SEARCH_LIMIT || this._duplicate === undefined) &&
+        this._hasCaptured(parent)
+      ) {
+        this._duplicate = parent;
+        return true;
+      }
+      if (offset < LINEAR_SEARCH_LIMIT) {
+        return false;
+      }
+      this._seen = new Set<GraphParentNode>(parents.slice(0, offset));
+    }
+
+    const size = this._seen.size;
+    this._seen.add(parent);
+    return this._seen.size === size;
+  }
 }
 
 function captureAncestorEpochs(
@@ -137,7 +225,7 @@ function captureAncestorEpochs(
 ): void {
   for (let i = 0, n = child._parents.length; i < n; i++) {
     const parent = child._parents[i];
-    ancestorEpochs.set(parent, child._parentEpochs[i]);
+    ancestorEpochs.set(parent, getParentEpoch(child, i));
     if (parent._isComputedNode) {
       captureAncestorEpochs(parent as unknown as GraphChildNode, ancestorEpochs);
     }
@@ -158,7 +246,7 @@ function collectChangedAncestors(
     if (!ancestorEpochs.has(parent)) {
       continue;
     }
-    if (parent.getLastChangedEpoch() !== ancestorEpochs.get(parent)) {
+    if (parent._getLastChangedEpoch() !== ancestorEpochs.get(parent)) {
       if (parent._isComputedNode) {
         tree[parent.getName()] = collectChangedAncestors(
           parent as unknown as GraphChildNode,

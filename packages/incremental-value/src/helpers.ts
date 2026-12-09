@@ -5,12 +5,25 @@ function isChildNode(node: unknown): node is GraphChildNode {
 }
 
 /**
- * Checks whether `node` is an internal `GraphParentNode`.
+ * Checks whether `node` is an internal stateful `GraphParentNode`.
+ *
+ * Context-free `ConstantValue` instances do not carry `_children` and return `false`.
  *
  * @internal
  */
 export function isGraphParentNode<T, TDiff>(node: unknown): node is GraphParentNode<T, TDiff> {
   return Boolean(node && typeof node === 'object' && '_children' in node);
+}
+
+/**
+ * Reads the recorded epoch for `child._parents[index]`, supporting inline single-parent epoch
+ * storage (`number`) as well as multi-parent arrays (`number[]`).
+ *
+ * @internal
+ */
+export function getParentEpoch(child: GraphChildNode, index: number): number {
+  const epochs = child._parentEpochs;
+  return typeof epochs === 'number' ? epochs : epochs[index];
 }
 
 /**
@@ -39,7 +52,8 @@ export function haveParentsChanged(child: GraphChildNode): boolean {
   for (let i = 0, n = child._parents.length; i < n; i++) {
     const parent = child._parents[i];
     parent._evaluateWithoutCapture(true);
-    if (parent.getLastChangedEpoch() !== child._parentEpochs[i]) {
+    // Refreshing a parent can re-enter `child` and replace its recorded epochs; read dynamically.
+    if (parent._getLastChangedEpoch() !== getParentEpoch(child, i)) {
       return true;
     }
   }
@@ -69,10 +83,12 @@ export function detach(parent: GraphParentNode, child: GraphChildNode): void {
 }
 
 /**
- * Adds `child` to `parent._children`, recursively attaching intermediate computed parents so
- * upstream invalidations reach `child`, and notifies leaf hooks on `0 -> 1` transitions.
+ * Adds `child` to `parent._children`, recursively attaching intermediate computed parents on the
+ * `0 -> 1` first-listener transition so upstream invalidations reach `child`, and notifies leaf
+ * hooks on `0 -> 1` transitions.
  *
- * Precondition: `parent` must already be up to date before `attach` is called.
+ * Precondition: `parent` must already be up to date (or handle `0 -> 1` staleness) before `attach`
+ * is called.
  *
  * @internal
  */
@@ -82,7 +98,8 @@ export function attach(parent: GraphParentNode, child: GraphChildNode): void {
     return;
   }
 
-  if (isChildNode(parent)) {
+  // Only the first listener needs to attach the upstream graph; the last listener detaches it.
+  if (isChildNode(parent) && parent._children.size() === 1) {
     for (let i = 0, n = parent._parents.length; i < n; i++) {
       attach(parent._parents[i], parent);
     }

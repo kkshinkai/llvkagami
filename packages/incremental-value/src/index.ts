@@ -2,10 +2,9 @@ export { AbstractIncrementalValue } from './abstract-incremental-value.js';
 export { ComputedValue } from './computed-value.js';
 export { ConstantValue } from './constant-value.js';
 export { EMPTY_ARRAY, RESET_VALUE, UNINITIALIZED } from './constants.js';
-export type { DebugNameSource, DebugOwner } from './debug-name.js';
 export { FromEventValue } from './from-event-value.js';
-export { EventScheduler, Reaction } from './reaction.js';
-export { Transaction } from './transaction.js';
+export { IncrementalContext, Revision, Transaction } from './incremental-context.js';
+export { AbstractReaction, Autorun, EventScheduler, Reaction } from './reaction.js';
 export { WithDiff } from './types.js';
 export type {
   ComputeDiff,

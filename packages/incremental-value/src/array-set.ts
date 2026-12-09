@@ -1,56 +1,59 @@
 /**
- * Maximum number of elements stored in flat array mode before promoting to a `Set`.
+ * Maximum number of elements stored inline + array before promoting to a `Set`.
  *
  * @internal
  */
 export const ARRAY_SIZE_THRESHOLD = 8;
 
+const EMPTY = Symbol('EMPTY');
+
 /**
- * Compact hybrid set used for dependency-graph `children` and `parentSet` collections.
+ * Compact hybrid set used for dependency-graph `_children` collections.
  *
- * Allocates no backing storage when empty, uses a dense fixed-length array up to
- * {@link ARRAY_SIZE_THRESHOLD} elements to avoid `Set` overhead on low-fanout nodes, and promotes
- * permanently to a `Set` once capacity is exceeded.
+ * Stores the first element inline without allocating any backing collection, allocates a small
+ * array of capacity `ARRAY_SIZE_THRESHOLD - 1` only when a second element is inserted, and
+ * promotes permanently to a `Set` once capacity is exceeded.
  *
  * @internal
  */
 export class ArraySet<T> implements Iterable<T> {
+  private _first: T | typeof EMPTY = EMPTY;
+  private _rest: T[] | null = null;
   private _set: Set<T> | null = null;
-  private _array: (T | undefined)[] | null = null;
-  private _arraySize = 0;
 
   public isEmpty(): boolean {
-    if (this._set !== null) {
-      return this._set.size === 0;
-    }
-    return this._arraySize === 0;
+    return this._set !== null ? this._set.size === 0 : this._first === EMPTY;
   }
 
   public add(element: T): boolean {
     if (this._set !== null) {
-      if (this._set.has(element)) {
-        return false;
-      }
+      const size = this._set.size;
       this._set.add(element);
-      return true;
+      return this._set.size !== size;
     }
 
-    if (this._array === null) {
-      this._array = new Array<T | undefined>(ARRAY_SIZE_THRESHOLD);
-    } else if (this._array.indexOf(element) !== -1) {
+    if (this._first === EMPTY) {
+      this._first = element;
+      return true;
+    }
+    if (this._first === element) {
       return false;
     }
 
-    if (this._arraySize < ARRAY_SIZE_THRESHOLD) {
-      this._array[this._arraySize] = element;
-      this._arraySize++;
-      return true;
+    if (this._rest === null) {
+      this._rest = new Array<T>(ARRAY_SIZE_THRESHOLD - 1);
+      this._rest.length = 1;
+      this._rest[0] = element;
+    } else if (this._rest.indexOf(element) !== -1) {
+      return false;
+    } else if (this._rest.length < ARRAY_SIZE_THRESHOLD - 1) {
+      this._rest.push(element);
+    } else {
+      this._set = new Set<T>([this._first, ...this._rest, element]);
+      this._first = EMPTY;
+      this._rest = null;
     }
 
-    this._set = new Set<T>(this._array as T[]);
-    this._set.add(element);
-    this._array = null;
-    this._arraySize = 0;
     return true;
   }
 
@@ -59,43 +62,45 @@ export class ArraySet<T> implements Iterable<T> {
       return this._set.delete(element);
     }
 
-    if (this._array === null) {
+    if (this._first === element) {
+      this._first = this._rest !== null && this._rest.length > 0 ? this._rest.pop()! : EMPTY;
+      return true;
+    }
+
+    if (this._rest === null) {
       return false;
     }
 
-    const index = this._array.indexOf(element);
+    const index = this._rest.indexOf(element);
     if (index === -1) {
       return false;
     }
 
-    this._arraySize--;
-    // Swap the last active item into the vacated slot so [0, _arraySize) stays dense.
-    this._array[index] = this._array[this._arraySize];
-    this._array[this._arraySize] = undefined;
+    const last = this._rest.pop()!;
+    if (index < this._rest.length) {
+      this._rest[index] = last;
+    }
     return true;
   }
 
   public visit(visitor: (item: T) => void): void {
     if (this._set !== null) {
       this._set.forEach(visitor);
-      return;
-    }
-
-    if (this._array === null) {
-      return;
-    }
-
-    for (let i = 0; i < this._arraySize; i++) {
-      visitor(this._array[i]!);
+    } else if (this._first !== EMPTY) {
+      visitor(this._first);
+      for (let i = 0; this._rest !== null && i < this._rest.length; i++) {
+        visitor(this._rest[i]);
+      }
     }
   }
 
   public *[Symbol.iterator](): IterableIterator<T> {
     if (this._set !== null) {
       yield* this._set;
-    } else if (this._array !== null) {
-      for (let i = 0; i < this._arraySize; i++) {
-        yield this._array[i]!;
+    } else if (this._first !== EMPTY) {
+      yield this._first;
+      for (let i = 0; this._rest !== null && i < this._rest.length; i++) {
+        yield this._rest[i];
       }
     }
   }
@@ -104,16 +109,17 @@ export class ArraySet<T> implements Iterable<T> {
     if (this._set !== null) {
       return this._set.has(element);
     }
-    return this._array !== null ? this._array.indexOf(element) !== -1 : false;
+    return this._first === element || (this._rest !== null && this._rest.indexOf(element) !== -1);
   }
 
   public clear(): void {
     if (this._set !== null) {
       this._set.clear();
-    } else if (this._array !== null) {
-      // Blank occupied slots in place rather than reallocating on every recompute/effect pass.
-      this._array.fill(undefined, 0, this._arraySize);
-      this._arraySize = 0;
+    } else {
+      this._first = EMPTY;
+      while (this._rest !== null && this._rest.length > 0) {
+        this._rest.pop();
+      }
     }
   }
 
@@ -121,6 +127,6 @@ export class ArraySet<T> implements Iterable<T> {
     if (this._set !== null) {
       return this._set.size;
     }
-    return this._arraySize;
+    return this._first === EMPTY ? 0 : 1 + (this._rest?.length ?? 0);
   }
 }

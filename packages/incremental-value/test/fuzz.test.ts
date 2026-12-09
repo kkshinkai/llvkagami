@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'vitest';
 import {
   ComputedValue,
+  IncrementalContext,
   Reaction,
-  Transaction,
   WritableValue,
   type IIncrementalValue,
   type IReader,
@@ -113,6 +113,7 @@ type Op =
   | { readonly type: 'flush_deferred' };
 
 class FuzzHarness {
+  public readonly context = new IncrementalContext();
   public readonly source: RandomSource;
   public deferredExecutes: Array<() => void> = [];
   public readonly systemState: FuzzSystemState = {
@@ -129,12 +130,17 @@ class FuzzHarness {
 
     repeat(this.source.nextIntInRange(1, 10), () => {
       const id = this.source.nextId();
-      this.systemState.atoms[id] = new WritableValue(this.source.selectOne(LETTERS), { name: id });
+      this.systemState.atoms[id] = new WritableValue(
+        this.context,
+        this.source.selectOne(LETTERS),
+        { name: id }
+      );
     });
 
     repeat(this.source.nextIntInRange(1, 10), () => {
       const id = this.source.nextId();
       this.systemState.atomsInAtoms[id] = new WritableValue(
+        this.context,
         this.source.selectOne(Object.values(this.systemState.atoms)),
         { name: id }
       );
@@ -143,7 +149,9 @@ class FuzzHarness {
     repeat(this.source.nextIntInRange(1, 10), () => {
       const id = this.source.nextId();
       const target = this.source.selectOne(Object.values(this.systemState.atoms));
-      this.systemState.atomsInDerivations[id] = new ComputedValue(() => target, { name: id });
+      this.systemState.atomsInDerivations[id] = new ComputedValue(this.context, () => target, {
+        name: id,
+      });
     });
 
     repeat(this.source.nextIntInRange(1, 10), () => {
@@ -161,6 +169,7 @@ class FuzzHarness {
 
       this.systemState.derivations[id] = {
         derivation: new ComputedValue(
+          this.context,
           (reader) => {
             if (unpack(inputA, reader) === unpack(inputB, reader)) {
               return unpack(inputC, reader);
@@ -183,7 +192,11 @@ class FuzzHarness {
       const target = this.source.selectOne(
         Object.values(this.systemState.derivations).map((d) => d.derivation)
       );
-      this.systemState.derivationsInDerivations[id] = new ComputedValue(() => target, { name: id });
+      this.systemState.derivationsInDerivations[id] = new ComputedValue(
+        this.context,
+        () => target,
+        { name: id }
+      );
     });
 
     const writableAtoms = Object.values(this.systemState.atoms);
@@ -236,7 +249,7 @@ class FuzzHarness {
 
       const effect = writeAtom
         ? (reader: IReader): void => {
-            const scope = Transaction.joinOrBegin();
+            const scope = this.context.joinOrBeginTransaction();
             try {
               writeAtom.set(writeLetter);
               effectBody(reader);
@@ -248,7 +261,7 @@ class FuzzHarness {
         : effectBody;
 
       this.systemState.reactors[reactorId] = {
-        reactor: new Reaction(effect, {
+        reactor: new Reaction(this.context, effect, {
           name: reactorId,
           scheduler: deferred
             ? { schedule: (execute) => this.deferredExecutes.push(execute) }
@@ -355,7 +368,7 @@ class FuzzHarness {
         this.systemState.atomsInAtoms[op.id].set(this.systemState.atoms[op.atomId]);
         break;
       case 'run_several_ops_in_transaction': {
-        const scope = Transaction.joinOrBegin();
+        const scope = this.context.joinOrBeginTransaction();
         try {
           for (const childOp of op.ops) {
             this.applyOp(childOp);
@@ -374,7 +387,7 @@ class FuzzHarness {
         break;
       case 'deref_derivation_in_transaction': {
         const { derivation, sneakyGet } = this.systemState.derivations[op.id];
-        const scope = Transaction.joinOrBegin();
+        const scope = this.context.joinOrBeginTransaction();
         try {
           this.systemState.atoms[op.atomId].set(op.value);
           const actual = derivation.get();

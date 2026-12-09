@@ -1,11 +1,9 @@
-import { Emitter, Event } from '@llvkagami/event';
+import { Event } from '@llvkagami/event';
 import { DisposableStore, type IDisposable } from '@llvkagami/lifecycle';
-import { ArraySet } from './array-set.js';
 import { CaptureSession } from './capture.js';
-import { GLOBAL_START_EPOCH } from './constants.js';
-import { DebugNameData } from './debug-name.js';
-import { attach, detach, haveParentsChanged } from './helpers.js';
-import { getGlobalEpoch } from './transaction.js';
+import { EMPTY_ARRAY, GLOBAL_START_EPOCH, RESET_VALUE } from './constants.js';
+import { attach, detach, haveParentsChanged, isGraphParentNode } from './helpers.js';
+import type { IncrementalContext } from './incremental-context.js';
 import type {
   GraphEffectNode,
   GraphParentNode,
@@ -17,23 +15,58 @@ import type {
 } from './types.js';
 
 /**
- * Capture session specialized for {@link Reaction} runs, providing lazy per-run
- * `DisposableStore` instances and synchronous self-disposal.
+ * Capture tracker specialized for {@link Autorun} and {@link Reaction} runs, providing lazy
+ * per-run `DisposableStore` instances and synchronous self-disposal.
  */
 class ReactionCaptureSession extends CaptureSession implements IReactionReader {
-  private readonly _reaction: Reaction<any>;
+  private readonly _reaction: AbstractReaction<any>;
+  private readonly _reactionBaselineEpoch: number;
 
-  public constructor(reaction: Reaction<any>) {
-    super(reaction);
+  public constructor(reaction: AbstractReaction<any>, baselineEpoch: number) {
+    super(reaction, baselineEpoch);
     this._reaction = reaction;
+    this._reactionBaselineEpoch = baselineEpoch;
   }
 
   public override read<T>(value: IIncrementalValueWithDiff<T, any>): T {
     this._ensureValid();
     if (this._reaction.isDisposed()) {
+      if (isGraphParentNode<T, any>(value)) {
+        this._ensureSameContext(value);
+      }
       return value.get();
     }
     return super.read(value);
+  }
+
+  public override readDiff<T, TDiff>(
+    value: IIncrementalValueWithDiff<T, TDiff>
+  ): RESET_VALUE | TDiff[] {
+    this._ensureValid();
+    if (this._reaction.isDisposed()) {
+      if (!isGraphParentNode<T, TDiff>(value)) {
+        return this._reactionBaselineEpoch === GLOBAL_START_EPOCH
+          ? RESET_VALUE
+          : (EMPTY_ARRAY as unknown as TDiff[]);
+      }
+      this._ensureSameContext(value);
+      value._evaluateWithoutCapture(true);
+      return value._getDiffSinceWithoutCapture(this._reactionBaselineEpoch);
+    }
+    return super.readDiff(value);
+  }
+
+  public override hasChanged(value: IIncrementalValueWithDiff<any, any>): boolean {
+    this._ensureValid();
+    if (this._reaction.isDisposed()) {
+      if (!isGraphParentNode(value)) {
+        return this._reactionBaselineEpoch === GLOBAL_START_EPOCH;
+      }
+      this._ensureSameContext(value);
+      value._evaluateWithoutCapture(true);
+      return this._reactionBaselineEpoch < value._getLastChangedEpoch();
+    }
+    return super.hasChanged(value);
   }
 
   public getStore(): DisposableStore {
@@ -53,7 +86,7 @@ class ReactionCaptureSession extends CaptureSession implements IReactionReader {
 }
 
 /**
- * `IScheduler` adapter that defers reaction execution until the next firing of a
+ * `IScheduler` adapter that defers reaction execution until the next firing of an
  * `@llvkagami/event` `Event` via `Event.once`.
  *
  * Pair with an `Emitter<void>`, `MicrotaskEmitter<void>`, or `DebounceEmitter<void>` to batch
@@ -64,7 +97,7 @@ class ReactionCaptureSession extends CaptureSession implements IReactionReader {
  * ```ts
  * const frameEmitter = new Emitter<void>();
  * const scheduler = new EventScheduler(frameEmitter.event);
- * const reaction = Reaction.autorun((reader) => render(model.getZoom(reader)), { scheduler });
+ * const sub = new Autorun(context, (reader) => render(model.readZoom(reader)), { scheduler });
  * ```
  */
 export class EventScheduler implements IScheduler, IDisposable {
@@ -95,68 +128,30 @@ export class EventScheduler implements IScheduler, IDisposable {
 }
 
 /**
- * Reactive side-effect observer node in the incremental dependency graph.
- *
- * Unifies three usage modes on one class:
- * 1. **Immediate disposable subscription (`Reaction.autorun`)**: attaches and schedules the first
- *    run immediately, re-running whenever any dependency read via `reader` changes, until
- *    `dispose()` is called.
- * 2. **Start/stop controller (`new Reaction` + `start()` / `stop()`)**: pauses and resumes
- *    listening repeatedly without re-running on `start()` unless a dependency actually changed
- *    while stopped (or `{ force: true }` is passed).
- * 3. **Manual execution split (`new Reaction` + `attach()` / `detach()` / `execute()`)**: separates
- *    dependency capture (`execute()`) from graph subscription (`attach()`), e.g. for external view
- *    integrations that evaluate during render and subscribe on mount.
- *
- * Reentrancy and disposal guarantees:
- * - One transaction or diamond update triggers at most one run of a `Reaction`.
- * - Writes performed inside an executing `Reaction` never re-enter `execute()` recursively; they
- *   settle sequentially after the current run finishes (throwing after 1000 non-quiescing passes).
- * - Disposing a `Reaction` permanently detaches it from all parents and disposes any items added
- *   to `reader.getStore()`, `reader.getDelayedStore()`, or `onDidSchedule`.
- *
- * @example
- * ```ts
- * const count = new WritableValue(0);
- * const sub = Reaction.autorun((reader) => {
- *   console.log('Count is now', count.read(reader));
- * });
- * count.set(1);
- * sub.dispose();
- * ```
+ * Shared monomorphic base class for reactive side-effect nodes ({@link Autorun} and
+ * {@link Reaction}).
  */
-export class Reaction<TResult = void> implements IDisposable {
-  /**
-   * Creates, attaches, and schedules a `Reaction` immediately.
-   *
-   * If `options?.store` is provided, registers the returned `Reaction` into that `DisposableStore`.
-   */
-  public static autorun(
-    effect: (reader: IReactionReader, lastReactedEpoch: number) => void,
-    options?: ReactionOptions
-  ): Reaction<void> {
-    const reaction = new Reaction<void>(effect, options);
-    reaction.attach();
-    reaction._scheduleEffect();
-    return reaction;
-  }
-
+export abstract class AbstractReaction<TResult = void> implements IDisposable {
+  /** @internal */
+  public readonly _context: IncrementalContext;
   /** @internal */
   public readonly _isEffectNode = true as const;
   /** @internal */
   public _lastTraversedEpoch = GLOBAL_START_EPOCH;
   /** @internal */
+  public _isAttaching = false;
+  /** @internal */
   public _debugAncestorEpochs: Map<GraphParentNode, number> | null = null;
   /** @internal */
-  public readonly _parentSet = new ArraySet<GraphParentNode>();
-  /** @internal */
-  public readonly _parentEpochs: number[] = [];
+  public _parentEpochs: number | number[] = GLOBAL_START_EPOCH;
   /** @internal */
   public readonly _parents: GraphParentNode[] = [];
 
-  private readonly _debugNameData: DebugNameData;
-  private readonly _runEffect: (reader: IReactionReader, lastReactedEpoch: number) => TResult;
+  private readonly _name: string;
+  private readonly _runEffect: (reader: IReactionReader) => TResult;
   private readonly _scheduler: IScheduler | undefined;
+  private readonly _boundMaybeExecute: () => void;
+
   private _isActivelyListening = false;
   private _isDisposed = false;
   private _lastReactedEpoch = GLOBAL_START_EPOCH;
@@ -165,55 +160,32 @@ export class Reaction<TResult = void> implements IDisposable {
   private _wasScheduledWhileExecuting = false;
   private _store: DisposableStore | undefined = undefined;
   private _delayedStore: DisposableStore | undefined = undefined;
-  private _onDidScheduleEmitter: Emitter<void> | undefined = undefined;
-  private readonly _boundMaybeExecute: () => void;
 
-  public constructor(
-    effect: (reader: IReactionReader, lastReactedEpoch: number) => TResult,
+  protected constructor(
+    context: IncrementalContext,
+    effect: (reader: IReactionReader) => TResult,
+    defaultName: string,
     options?: ReactionOptions
   ) {
-    this._debugNameData = new DebugNameData(options?.owner, options?.name, effect);
+    this._context = context;
+    this._name = options?.name || effect.name || defaultName;
     this._runEffect = effect;
     this._scheduler = options?.scheduler;
     this._boundMaybeExecute = () => this._maybeExecute();
-    if (options?.store) {
-      options.store.add(this);
-    }
   }
 
   /**
-   * Event fired each time upstream dependency changes schedule this reaction.
-   *
-   * Lazily allocates its backing `Emitter<void>` on first access and disposes it when this
-   * `Reaction` is disposed.
+   * Returns the {@link IncrementalContext} to which this effect belongs.
    */
-  public get onDidSchedule(): Event<void> {
-    if (this._isDisposed) {
-      return Event.None;
-    }
-    this._onDidScheduleEmitter ??= new Emitter<void>();
-    return this._onDidScheduleEmitter.event;
+  public getContext(): IncrementalContext {
+    return this._context;
   }
 
   /**
-   * Diagnostic name of this reaction.
+   * Diagnostic name of this effect.
    */
   public getName(): string {
-    return this._debugNameData.getName(this, 'Reaction');
-  }
-
-  /**
-   * Returns `true` when this reaction is attached and actively listening to its captured parents.
-   */
-  public isActivelyListening(): boolean {
-    return this._isActivelyListening;
-  }
-
-  /**
-   * Returns the total number of times this reaction has been scheduled.
-   */
-  public getScheduleCount(): number {
-    return this._scheduleCount;
+    return this._name;
   }
 
   /**
@@ -224,105 +196,24 @@ export class Reaction<TResult = void> implements IDisposable {
   }
 
   /**
-   * Attaches this reaction to its parents and schedules execution if it has never run, if any
-   * captured parent changed while stopped, or if `options?.force` is `true`.
-   */
-  public start(options?: StartReactionOptions): void {
-    if (this._isDisposed) {
-      return;
-    }
-    const force = options?.force ?? false;
-    this.attach();
-    if (force) {
-      this._scheduleEffect();
-    } else {
-      this._maybeScheduleEffect();
-    }
-  }
-
-  /**
-   * Detaches this reaction from its parents without disposing per-run stores, allowing a later
-   * {@link start} call to resume without redundant re-execution when nothing changed.
-   */
-  public stop(): void {
-    this.detach();
-  }
-
-  /**
-   * Marks this reaction as actively listening and refreshes + attaches all previously captured
-   * parents without immediately executing the reaction body.
-   */
-  public attach(): void {
-    if (this._isDisposed) {
-      return;
-    }
-    this._isActivelyListening = true;
-    for (let i = 0, n = this._parents.length; i < n; i++) {
-      const parent = this._parents[i];
-      parent._evaluateWithoutCapture(true);
-      attach(parent, this);
-    }
-  }
-
-  /**
-   * Stops actively listening and detaches from all currently captured parents.
-   */
-  public detach(): void {
-    this._isActivelyListening = false;
-    for (let i = 0, n = this._parents.length; i < n; i++) {
-      detach(this._parents[i], this);
-    }
-  }
-
-  /**
-   * Immediately executes the reaction body once (capturing fresh dependencies) and settles any
-   * synchronous self-invalidating writes sequentially afterwards.
-   */
-  public execute(): TResult {
-    if (this._executeDepth > 0) {
-      return this._executeOnce();
-    }
-
-    this._wasScheduledWhileExecuting = false;
-    let result = this._executeOnce();
-
-    for (let depth = 0; this._wasScheduledWhileExecuting; depth++) {
-      this._wasScheduledWhileExecuting = false;
-      if (depth >= 1000) {
-        throw new Error('Reaction update depth limit exceeded');
-      }
-      if (!this._isActivelyListening) {
-        break;
-      }
-      if (!haveParentsChanged(this)) {
-        this._lastReactedEpoch = getGlobalEpoch();
-        break;
-      }
-      result = this._executeOnce();
-    }
-
-    return result;
-  }
-
-  /**
-   * Permanently detaches this reaction, disposes any active per-run `DisposableStore`s and
-   * `onDidSchedule` listeners, and makes subsequent `start` / `attach` calls no-ops.
+   * Permanently detaches this effect from all captured parents and disposes any active per-run
+   * `DisposableStore` instances.
    */
   public dispose(): void {
     if (this._isDisposed) {
       return;
     }
     this._isDisposed = true;
-    this.detach();
+    this._detach();
 
     if (this._executeDepth === 0) {
       this._clearParentsAndStores();
     }
+  }
 
-    if (this._onDidScheduleEmitter !== undefined) {
-      this._onDidScheduleEmitter.dispose();
-      this._onDidScheduleEmitter = undefined;
-    }
+  /** @internal */
+  public isActivelyListening(): boolean {
+    return this._isActivelyListening;
   }
 
   /** @internal */
@@ -330,8 +221,8 @@ export class Reaction<TResult = void> implements IDisposable {
     if (!this._isActivelyListening) {
       return;
     }
-    const globalEpoch = getGlobalEpoch();
-    if (this._lastReactedEpoch === globalEpoch) {
+    const currentEpoch = this._context._epoch;
+    if (this._lastReactedEpoch === currentEpoch) {
       return;
     }
 
@@ -339,7 +230,7 @@ export class Reaction<TResult = void> implements IDisposable {
       (this._lastReactedEpoch !== GLOBAL_START_EPOCH || this._parents.length > 0) &&
       !haveParentsChanged(this)
     ) {
-      this._lastReactedEpoch = globalEpoch;
+      this._lastReactedEpoch = currentEpoch;
       return;
     }
 
@@ -352,7 +243,6 @@ export class Reaction<TResult = void> implements IDisposable {
       return;
     }
     this._scheduleCount++;
-    this._onDidScheduleEmitter?.fire();
     if (this._scheduler !== undefined) {
       this._scheduler.schedule(this._boundMaybeExecute);
     } else {
@@ -378,6 +268,82 @@ export class Reaction<TResult = void> implements IDisposable {
     return this._delayedStore;
   }
 
+  protected _getScheduleCount(): number {
+    return this._scheduleCount;
+  }
+
+  protected _start(options?: StartReactionOptions): void {
+    if (this._isDisposed) {
+      return;
+    }
+    const force = options?.force ?? false;
+    this._attach();
+    if (force) {
+      this._scheduleEffect();
+    } else {
+      this._maybeScheduleEffect();
+    }
+  }
+
+  protected _attach(): void {
+    if (this._isDisposed) {
+      return;
+    }
+    this._isActivelyListening = true;
+    const n = this._parents.length;
+    if (n === 0) {
+      return;
+    }
+    const wasAttaching = this._isAttaching;
+    this._isAttaching = true;
+    try {
+      for (let i = 0; i < n && i < this._parents.length && this._isActivelyListening; i++) {
+        const parent = this._parents[i];
+        // Refreshing a stale computed parent can trigger a nested run of this effect; `_isAttaching`
+        // forces nested captures to attach even matching prefix slots during this loop.
+        parent._evaluateWithoutCapture(true);
+        if (this._isActivelyListening && this._parents[i] === parent) {
+          attach(parent, this);
+        }
+      }
+    } finally {
+      this._isAttaching = wasAttaching;
+    }
+  }
+
+  protected _detach(): void {
+    this._isActivelyListening = false;
+    for (let i = 0, n = this._parents.length; i < n; i++) {
+      detach(this._parents[i], this);
+    }
+  }
+
+  protected _execute(): TResult {
+    if (this._executeDepth > 0) {
+      return this._executeOnce();
+    }
+
+    this._wasScheduledWhileExecuting = false;
+    let result = this._executeOnce();
+
+    for (let depth = 0; this._wasScheduledWhileExecuting; depth++) {
+      this._wasScheduledWhileExecuting = false;
+      if (depth >= 1000) {
+        throw new Error('Reaction update depth limit exceeded');
+      }
+      if (!this._isActivelyListening) {
+        break;
+      }
+      if (!haveParentsChanged(this)) {
+        this._lastReactedEpoch = this._context._epoch;
+        break;
+      }
+      result = this._executeOnce();
+    }
+
+    return result;
+  }
+
   private _maybeExecute(): void {
     if (!this._isActivelyListening) {
       return;
@@ -386,7 +352,7 @@ export class Reaction<TResult = void> implements IDisposable {
       this._wasScheduledWhileExecuting = true;
       return;
     }
-    this.execute();
+    this._execute();
   }
 
   private _executeOnce(): TResult {
@@ -400,10 +366,10 @@ export class Reaction<TResult = void> implements IDisposable {
       this._store = undefined;
     }
 
-    const session = new ReactionCaptureSession(this);
+    const session = new ReactionCaptureSession(this, this._lastReactedEpoch);
     try {
-      const currentEpoch = getGlobalEpoch();
-      const result = this._runEffect(session, this._lastReactedEpoch);
+      const currentEpoch = this._context._epoch;
+      const result = this._runEffect(session);
       this._lastReactedEpoch = currentEpoch;
       return result;
     } finally {
@@ -413,7 +379,7 @@ export class Reaction<TResult = void> implements IDisposable {
       }
       this._executeDepth--;
       if (this._isDisposed && this._executeDepth === 0) {
-        this.detach();
+        this._detach();
         this._clearParentsAndStores();
       }
     }
@@ -421,8 +387,11 @@ export class Reaction<TResult = void> implements IDisposable {
 
   private _clearParentsAndStores(): void {
     this._parents.length = 0;
-    this._parentEpochs.length = 0;
-    this._parentSet.clear();
+    if (typeof this._parentEpochs === 'number') {
+      this._parentEpochs = GLOBAL_START_EPOCH;
+    } else {
+      this._parentEpochs.length = 0;
+    }
     if (this._store !== undefined) {
       this._store.dispose();
       this._store = undefined;
@@ -434,5 +403,120 @@ export class Reaction<TResult = void> implements IDisposable {
   }
 }
 
-const _assertReactionEffect: GraphEffectNode = null as unknown as Reaction<unknown>;
+/**
+ * Disposable reactive side-effect subscription that attaches and schedules its initial run
+ * immediately upon construction, re-running whenever any value read via `reader` changes until
+ * {@link dispose} is called.
+ *
+ * Exposes only `IDisposable` lifecycle management (`dispose()`, `isDisposed()`, `getName()`,
+ * `getContext()`). Use {@link Reaction} when explicit `start()` / `stop()` pause-and-resume control
+ * is needed.
+ *
+ * @example
+ * ```ts
+ * const context = new IncrementalContext();
+ * const count = new WritableValue(context, 0);
+ * const sub = new Autorun(context, (reader) => {
+ *   console.log('Count is now', count.read(reader));
+ * });
+ * count.set(1);
+ * sub.dispose();
+ * ```
+ */
+export class Autorun extends AbstractReaction<void> {
+  public constructor(
+    context: IncrementalContext,
+    effect: (reader: IReactionReader) => void,
+    options?: ReactionOptions
+  ) {
+    super(context, effect, 'Autorun', options);
+    this._attach();
+    this._scheduleEffect();
+  }
+}
+
+/**
+ * Controllable reactive side-effect node that starts dormant and can be started, paused, and
+ * resumed repeatedly via {@link start} and {@link stop} until permanently disposed via
+ * {@link dispose}.
+ *
+ * Calling {@link start} after {@link stop} avoids redundant re-execution when no captured parent
+ * changed while stopped (unless `{ force: true }` is passed). Low-level view integrations may also
+ * separate dependency capture ({@link execute}) from subscription management ({@link attach} /
+ * {@link detach}).
+ *
+ * @example
+ * ```ts
+ * const sync = new Reaction(context, (reader) => {
+ *   render(model.readPhysicalScale(reader));
+ * });
+ * sync.start();
+ * sync.stop();
+ * sync.dispose();
+ * ```
+ */
+export class Reaction<TResult = void> extends AbstractReaction<TResult> {
+  public constructor(
+    context: IncrementalContext,
+    effect: (reader: IReactionReader) => TResult,
+    options?: ReactionOptions
+  ) {
+    super(context, effect, 'Reaction', options);
+  }
+
+  /**
+   * Returns `true` when this reaction is attached and actively listening to its captured parents.
+   */
+  public override isActivelyListening(): boolean {
+    return super.isActivelyListening();
+  }
+
+  /**
+   * Returns the total number of times this reaction has been scheduled.
+   */
+  public getScheduleCount(): number {
+    return this._getScheduleCount();
+  }
+
+  /**
+   * Attaches this reaction to its parents and schedules execution if it has never run, if any
+   * captured parent changed while stopped, or if `options?.force` is `true`.
+   */
+  public start(options?: StartReactionOptions): void {
+    this._start(options);
+  }
+
+  /**
+   * Detaches this reaction from its parents without disposing per-run stores, allowing a later
+   * {@link start} call to resume without redundant re-execution when nothing changed.
+   */
+  public stop(): void {
+    this._detach();
+  }
+
+  /**
+   * Marks this reaction as actively listening and refreshes + attaches all previously captured
+   * parents without immediately executing the reaction body.
+   */
+  public attach(): void {
+    this._attach();
+  }
+
+  /**
+   * Stops actively listening and detaches from all currently captured parents.
+   */
+  public detach(): void {
+    this._detach();
+  }
+
+  /**
+   * Immediately executes the reaction body once (capturing fresh dependencies) and settles any
+   * synchronous self-invalidating writes sequentially afterwards.
+   */
+  public execute(): TResult {
+    return this._execute();
+  }
+}
+
+const _assertReactionEffect: GraphEffectNode = null as unknown as AbstractReaction<unknown>;
 void _assertReactionEffect;

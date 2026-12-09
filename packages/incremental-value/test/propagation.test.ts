@@ -1,18 +1,21 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  Autorun,
   ComputedValue,
+  IncrementalContext,
   Reaction,
-  Transaction,
+  RESET_VALUE,
   WritableValue,
   type IReader,
 } from '../src/index.js';
 
 describe('change propagation (P)', () => {
   it('[P1] runs reactions synchronously before set returns', () => {
-    const a = new WritableValue(1);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1);
     let observed = 0;
 
-    const sub = Reaction.autorun((reader) => {
+    const sub = new Autorun(context, (reader) => {
       observed = a.read(reader);
     });
 
@@ -22,13 +25,14 @@ describe('change propagation (P)', () => {
   });
 
   it('[P2] reaches reactions through chains of ComputedValues only along listening edges', () => {
-    const a = new WritableValue(1);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1);
     const double = vi.fn((reader: IReader) => a.read(reader) * 2);
-    const c1 = new ComputedValue(double);
-    const c2 = new ComputedValue((reader) => c1.read(reader) + 1);
+    const c1 = new ComputedValue(context, double);
+    const c2 = new ComputedValue(context, (reader) => c1.read(reader) + 1);
 
     let last = 0;
-    const sub = Reaction.autorun((reader) => {
+    const sub = new Autorun(context, (reader) => {
       last = c2.read(reader);
     });
 
@@ -45,15 +49,16 @@ describe('change propagation (P)', () => {
   });
 
   it('[P3] runs a reaction once per change in a diamond-shaped graph', () => {
-    const a = new WritableValue(1);
-    const left = new ComputedValue((reader) => a.read(reader) + 1);
-    const right = new ComputedValue((reader) => a.read(reader) * 2);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 1);
+    const left = new ComputedValue(context, (reader) => a.read(reader) + 1);
+    const right = new ComputedValue(context, (reader) => a.read(reader) * 2);
 
     const effect = vi.fn((reader: IReader) => {
       left.read(reader);
       right.read(reader);
     });
-    const sub = Reaction.autorun(effect);
+    const sub = new Autorun(context, effect);
 
     expect(effect).toHaveBeenCalledTimes(1);
 
@@ -63,12 +68,60 @@ describe('change propagation (P)', () => {
   });
 });
 
-describe('setting values during the reaction phase (P4, P5, P6, P7)', () => {
-  it('[P4] allows reactions to set WritableValues', () => {
-    const a = new WritableValue(0);
-    const b = new WritableValue(0);
+describe('setting values during the reaction phase (P3, P4, P5, P6, P7)', () => {
+  it('[P3][P4][P6] schedules a deferred listener once across multiple writes in one pass', () => {
+    const context = new IncrementalContext();
+    const trigger = new WritableValue(context, 0, { name: 'trigger' });
+    const a = new WritableValue(context, 0, { name: 'a' });
+    const b = new WritableValue(context, 0, { name: 'b' });
+    const pending: Array<() => void> = [];
+    const seen: number[] = [];
 
-    const sub = Reaction.autorun((reader) => {
+    const readerSub = new Autorun(
+      context,
+      (reader) => {
+        seen.push(a.read(reader) + b.read(reader));
+      },
+      {
+        name: 'reader',
+        scheduler: {
+          schedule: (execute) => pending.push(execute),
+        },
+      }
+    );
+    pending.pop()!();
+
+    const writerSub = new Autorun(
+      context,
+      (reader) => {
+        const value = trigger.read(reader);
+        a.set(value);
+        const tx = context.beginTransaction();
+        try {
+          b.set(value);
+          tx.commit();
+        } finally {
+          tx.dispose();
+        }
+      },
+      { name: 'writer' }
+    );
+
+    trigger.set(1);
+    expect(pending).toHaveLength(1);
+    pending.pop()!();
+    expect(seen).toEqual([0, 2]);
+
+    writerSub.dispose();
+    readerSub.dispose();
+  });
+
+  it('[P4] allows reactions to set WritableValues', () => {
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 0);
+    const b = new WritableValue(context, 0);
+
+    const sub = new Autorun(context, (reader) => {
       b.set(a.read(reader) + 1);
     });
 
@@ -79,14 +132,16 @@ describe('setting values during the reaction phase (P4, P5, P6, P7)', () => {
 
   it('[P5][P8] throws if a reaction enters an infinite update loop', () => {
     expect(() => {
-      const a = new WritableValue(0);
-      Reaction.autorun((reader) => {
+      const context = new IncrementalContext();
+      const a = new WritableValue(context, 0);
+      new Autorun(context, (reader) => {
         a.set(a.read(reader) + 1);
       });
     }).toThrow('Reaction update depth limit exceeded');
 
-    const b = new WritableValue(1);
-    const r = new Reaction((reader) => {
+    const context2 = new IncrementalContext();
+    const b = new WritableValue(context2, 1);
+    const r = new Reaction(context2, (reader) => {
       if (b.read(reader) < Number.POSITIVE_INFINITY) {
         b.update((val) => val + 1);
       }
@@ -95,10 +150,11 @@ describe('setting values during the reaction phase (P4, P5, P6, P7)', () => {
   });
 
   it('[P4][P6] converges across transactions opened inside reactions', () => {
-    const a = new WritableValue(0);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 0);
 
-    const sub = Reaction.autorun((reader) => {
-      const scope = Transaction.joinOrBegin();
+    const sub = new Autorun(context, (reader) => {
+      const scope = context.joinOrBeginTransaction();
       try {
         if (a.read(reader) < 10) {
           a.set(a.read(reader) + 1);
@@ -114,12 +170,13 @@ describe('setting values during the reaction phase (P4, P5, P6, P7)', () => {
   });
 
   it('[P7] keeps ComputedValues fresh when read after writes inside a reaction', () => {
-    const a = new WritableValue(0);
-    const b = new WritableValue(0);
-    const c = new ComputedValue((reader) => b.read(reader) * 2);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 0);
+    const b = new WritableValue(context, 0);
+    const c = new ComputedValue(context, (reader) => b.read(reader) * 2);
 
     let cValue = 0;
-    const sub1 = Reaction.autorun((reader) => {
+    const sub1 = new Autorun(context, (reader) => {
       b.set(a.read(reader) + 1);
       cValue = c.read(reader);
     });
@@ -128,7 +185,7 @@ describe('setting values during the reaction phase (P4, P5, P6, P7)', () => {
     expect(b.get()).toBe(1);
     expect(cValue).toBe(2);
 
-    const tx = Transaction.joinOrBegin();
+    const tx = context.joinOrBeginTransaction();
     try {
       a.set(1);
       tx.commit();
@@ -138,13 +195,13 @@ describe('setting values during the reaction phase (P4, P5, P6, P7)', () => {
     expect(cValue).toBe(4);
     sub1.dispose();
 
-    const x = new WritableValue(0);
-    const y = new WritableValue(1);
-    const z = new WritableValue(0);
-    const d = new ComputedValue((reader) => x.read(reader) * 2);
+    const x = new WritableValue(context, 0);
+    const y = new WritableValue(context, 1);
+    const z = new WritableValue(context, 0);
+    const d = new ComputedValue(context, (reader) => x.read(reader) * 2);
 
     let dValue = 0;
-    const sub2 = Reaction.autorun((reader) => {
+    const sub2 = new Autorun(context, (reader) => {
       x.set(y.read(reader));
       z.set(x.read(reader));
       dValue = d.read(reader);
@@ -157,21 +214,22 @@ describe('setting values during the reaction phase (P4, P5, P6, P7)', () => {
   });
 
   it('[P6] supports nested and aborted transactions during a reaction and defers chained effects', () => {
-    const a = new WritableValue(0);
-    const b = new WritableValue(0);
-    const c = new WritableValue(0);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 0);
+    const b = new WritableValue(context, 0);
+    const c = new WritableValue(context, 0);
 
     const aChanged = vi.fn();
     const bChanged = vi.fn();
     const cChanged = vi.fn();
 
-    const subA = Reaction.autorun((reader) => {
+    const subA = new Autorun(context, (reader) => {
       a.read(reader);
       aChanged();
     });
 
-    const subB = Reaction.autorun((reader) => {
-      const tx = new Transaction();
+    const subB = new Autorun(context, (reader) => {
+      const tx = context.beginTransaction();
       try {
         a.set(b.read(reader) + 1);
         tx.commit();
@@ -181,8 +239,8 @@ describe('setting values during the reaction phase (P4, P5, P6, P7)', () => {
       bChanged();
     });
 
-    const subC = Reaction.autorun((reader) => {
-      const tx = new Transaction();
+    const subC = new Autorun(context, (reader) => {
+      const tx = context.beginTransaction();
       try {
         b.set(c.read(reader) + 1);
         tx.commit();
@@ -212,17 +270,18 @@ describe('setting values during the reaction phase (P4, P5, P6, P7)', () => {
   });
 
   it('[P6][T2][P7] actively-listening and incremental ComputedValues read inside a transaction during a reaction see in-transaction values', () => {
-    const log = new WritableValue<number[], number[]>([], {
+    const context = new IncrementalContext();
+    const log = new WritableValue<number[], number[]>(context, [], {
       name: 'log',
       historyLength: 10,
       computeDiff: (prev, next) => next.slice(prev.length),
     });
-    const sum = new ComputedValue<number>((reader, prev, lastComputedEpoch) => {
+    const sum = new ComputedValue<number>(context, (reader, prev) => {
       if (ComputedValue.isUninitialized(prev)) {
         return log.read(reader).reduce((acc, n) => acc + n, 0);
       }
-      const diffs = log.readDiffSince(reader, lastComputedEpoch);
-      if (typeof diffs === 'symbol') {
+      const diffs = log.readDiff(reader);
+      if (diffs === RESET_VALUE) {
         return log.read(reader).reduce((acc, n) => acc + n, 0);
       }
       let total = prev;
@@ -234,19 +293,19 @@ describe('setting values during the reaction phase (P4, P5, P6, P7)', () => {
       return total;
     });
 
-    const listener = Reaction.autorun((reader) => {
+    const listener = new Autorun(context, (reader) => {
       sum.read(reader);
     });
 
-    const trigger = new WritableValue(0);
+    const trigger = new WritableValue(context, 0);
     const seen: number[] = [];
     let done = false;
-    const driver = Reaction.autorun((reader) => {
+    const driver = new Autorun(context, (reader) => {
       if (trigger.read(reader) === 0 || done) {
         return;
       }
       done = true;
-      const scope = Transaction.joinOrBegin();
+      const scope = context.joinOrBeginTransaction();
       try {
         log.update((items) => [...items, 10]);
         seen.push(sum.get());
@@ -267,12 +326,14 @@ describe('setting values during the reaction phase (P4, P5, P6, P7)', () => {
   });
 
   it('[C2][E6] a ComputedValue traversed for a deferred reaction is not served stale to a subsequent reaction', () => {
-    const a = new WritableValue(0);
-    const b = new WritableValue(0);
-    const c = new ComputedValue((reader) => a.read(reader));
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 0);
+    const b = new WritableValue(context, 0);
+    const c = new ComputedValue(context, (reader) => a.read(reader));
     const deferred: Array<() => void> = [];
 
     const r = new Reaction(
+      context,
       (reader) => {
         b.read(reader);
         c.read(reader);
@@ -286,7 +347,7 @@ describe('setting values during the reaction phase (P4, P5, P6, P7)', () => {
     r.attach();
     r.execute();
 
-    const tx = new Transaction();
+    const tx = context.beginTransaction();
     try {
       b.set(1);
       a.set(1);
@@ -295,9 +356,9 @@ describe('setting values during the reaction phase (P4, P5, P6, P7)', () => {
       tx.dispose();
     }
 
-    const z = new WritableValue(0);
+    const z = new WritableValue(context, 0);
     const seen: number[] = [];
-    const sub = Reaction.autorun((reader) => {
+    const sub = new Autorun(context, (reader) => {
       if (z.read(reader) > 0) {
         seen.push(c.read(reader));
       }
@@ -318,21 +379,21 @@ describe('setting values during the reaction phase (P4, P5, P6, P7)', () => {
 describe('reactions that set values outside the reaction phase (P8)', () => {
   it.each([
     [
-      'Reaction.autorun',
-      (fn: (reader: IReader) => void) => Reaction.autorun(fn),
+      'new Autorun',
+      (ctx: IncrementalContext, fn: (reader: IReader) => void) => new Autorun(ctx, fn),
     ],
     [
       'Reaction.start',
-      (fn: (reader: IReader) => void) => {
-        const r = new Reaction(fn);
+      (ctx: IncrementalContext, fn: (reader: IReader) => void) => {
+        const r = new Reaction(ctx, fn);
         r.start();
         return r;
       },
     ],
     [
       'Reaction.execute',
-      (fn: (reader: IReader) => void) => {
-        const r = new Reaction(fn);
+      (ctx: IncrementalContext, fn: (reader: IReader) => void) => {
+        const r = new Reaction(ctx, fn);
         r.attach();
         r.execute();
         return r;
@@ -341,11 +402,12 @@ describe('reactions that set values outside the reaction phase (P8)', () => {
   ])(
     '[P8] a first run via %s that sets one of its own parents re-runs sequentially instead of nesting',
     (_, start) => {
-      const initialized = new WritableValue(false, { name: 'initialized' });
-      const b = new WritableValue(0, { name: 'b' });
+      const context = new IncrementalContext();
+      const initialized = new WritableValue(context, false, { name: 'initialized' });
+      const b = new WritableValue(context, 0, { name: 'b' });
       const log: string[] = [];
 
-      const handle = start((reader) => {
+      const handle = start(context, (reader) => {
         log.push('start');
         if (!initialized.read(reader)) {
           initialized.set(true);
@@ -363,11 +425,12 @@ describe('reactions that set values outside the reaction phase (P8)', () => {
   );
 
   it('[P8][E4][E7] handles dropped parents, mid-run detach, and first-run throws without re-entering', () => {
-    const a = new WritableValue(0);
+    const context = new IncrementalContext();
+    const a = new WritableValue(context, 0);
     let readsA = true;
     let runs = 0;
 
-    const r1 = new Reaction((reader) => {
+    const r1 = new Reaction(context, (reader) => {
       runs++;
       if (readsA) {
         a.read(reader);
@@ -385,9 +448,9 @@ describe('reactions that set values outside the reaction phase (P8)', () => {
     r1.dispose();
 
     // Mid-run detach skips extra run [E7]
-    const b = new WritableValue(0);
+    const b = new WritableValue(context, 0);
     let detachRuns = 0;
-    const r2 = new Reaction((reader) => {
+    const r2 = new Reaction(context, (reader) => {
       detachRuns++;
       b.set(b.read(reader) + 1);
       r2.detach();
@@ -399,9 +462,9 @@ describe('reactions that set values outside the reaction phase (P8)', () => {
     r2.dispose();
 
     // First-run throw is not re-entered
-    const c = new WritableValue(0);
+    const c = new WritableValue(context, 0);
     let throwRuns = 0;
-    const r3 = new Reaction((reader) => {
+    const r3 = new Reaction(context, (reader) => {
       throwRuns++;
       c.set(c.read(reader) + 1);
       throw new Error('boom');
