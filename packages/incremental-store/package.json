@@ -1,0 +1,39 @@
+{
+  "name": "@llvkagami/incremental-store",
+  "version": "0.0.0-alpha.1",
+  "description": "In-memory incremental object and record store with persistent HAMT maps, typed table views, secondary indexes, side-effect hooks, and rollbackable transactions.",
+  "license": "MIT",
+  "author": "Kk Shinkai <i@shinkai.moe>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kkshinkai/llvkagami.git",
+    "directory": "packages/incremental-store"
+  },
+  "bugs": "https://github.com/kkshinkai/llvkagami/issues",
+  "homepage": "https://github.com/kkshinkai/llvkagami/tree/main/packages/incremental-store#readme",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "prepack": "pnpm build"
+  },
+  "dependencies": {
+    "@llvkagami/event": "workspace:*",
+    "@llvkagami/incremental-value": "workspace:*",
+    "@llvkagami/lifecycle": "workspace:*"
+  }
+}
