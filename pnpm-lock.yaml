@@ -44,6 +44,18 @@ importers:
 
   packages/lifecycle: {}
 
+  packages/statecharts:
+    dependencies:
+      '@llvkagami/event':
+        specifier: workspace:*
+        version: link:../event
+      '@llvkagami/incremental-value':
+        specifier: workspace:*
+        version: link:../incremental-value
+      '@llvkagami/lifecycle':
+        specifier: workspace:*
+        version: link:../lifecycle
+
 packages:
 
   '@jridgewell/resolve-uri@3.1.3':
