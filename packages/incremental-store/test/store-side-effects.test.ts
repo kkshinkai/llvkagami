@@ -1,4 +1,9 @@
-import { Autorun, IncrementalContext, type IEquatable } from '@llvkagami/incremental-value';
+import {
+  Autorun,
+  EqualityComparer,
+  IncrementalContext,
+  type IEquatable,
+} from '@llvkagami/incremental-value';
 import { DisposableStore } from '@llvkagami/lifecycle';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -136,7 +141,7 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
     const arrowsByTo = arrows.index((a) => a.getToId());
 
     const snapNote = (note: StickyNote): StickyNote => {
-      const cfg = store.get(gridId);
+      const cfg = store.read(gridId, undefined);
       if (cfg === undefined || !cfg.snapEnabled) {
         return note;
       }
@@ -156,8 +161,8 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
     );
     disposables.add(
       stickies.onAfterDelete((deletedNote) => {
-        const outgoing = arrowsByFrom.get().get(deletedNote.id);
-        const incoming = arrowsByTo.get().get(deletedNote.id);
+        const outgoing = arrowsByFrom.read(undefined).get(deletedNote.id);
+        const incoming = arrowsByTo.read(undefined).get(deletedNote.id);
         const toRemove: RecordId<Arrow>[] = [];
         if (outgoing !== undefined) {
           toRemove.push(...outgoing);
@@ -181,19 +186,19 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
       new Arrow(a1Id, n1Id, n2Id),
     ]);
 
-    expect(store.get(n1Id)?.getX()).toBe(20);
-    expect(store.get(n1Id)?.getY()).toBe(20);
-    expect(store.get(n2Id)?.getX()).toBe(100);
-    expect(store.get(n2Id)?.getY()).toBe(200);
-    expect(store.has(a1Id)).toBe(true);
+    expect(store.read(n1Id, undefined)?.getX()).toBe(20);
+    expect(store.read(n1Id, undefined)?.getY()).toBe(20);
+    expect(store.read(n2Id, undefined)?.getX()).toBe(100);
+    expect(store.read(n2Id, undefined)?.getY()).toBe(200);
+    expect(store.readHas(a1Id, undefined)).toBe(true);
 
     // Deleting n1 cascades and removes connected arrow a1 inside the same transaction!
     const historyEvents: HistoryEntry<BoardRecord>[] = [];
     disposables.add(store.onDidChange((e) => historyEvents.push(e)));
 
     store.remove([n1Id]);
-    expect(store.has(n1Id)).toBe(false);
-    expect(store.has(a1Id)).toBe(false);
+    expect(store.readHas(n1Id, undefined)).toBe(false);
+    expect(store.readHas(a1Id, undefined)).toBe(false);
     expect(historyEvents).toHaveLength(1);
     expect(Object.keys(historyEvents[0].changes.removed).sort()).toEqual([a1Id, n1Id].sort());
   });
@@ -207,7 +212,7 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
     disposables.add(stickies.onBeforeCreate((n) => n.withPosition(n.getX() * 2, n.getY())));
 
     store.put([new StickyNote(id1, 'Note 1', 5, 0, true), new StickyNote(id2, 'Note 2', 0, 0)]);
-    expect(store.get(id1)?.getX()).toBe(30); // (5 + 10) * 2
+    expect(store.read(id1, undefined)?.getX()).toBe(30); // (5 + 10) * 2
 
     // beforeChange returning prev blocks update completely
     disposables.add(stickies.onBeforeChange((prev, next) => (prev.isLocked() ? prev : next)));
@@ -215,7 +220,7 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
     disposables.add(store.onDidChange(onChangeSpy));
 
     store.update(id1, (n) => n.withText('Blocked'));
-    expect(store.get(id1)?.getText()).toBe('Note 1');
+    expect(store.read(id1, undefined)?.getText()).toBe('Note 1');
     expect(onChangeSpy).not.toHaveBeenCalled();
 
     // beforeDelete returning false blocks only locked notes
@@ -228,8 +233,8 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
       })
     );
     store.remove([id1, id2]);
-    expect(store.has(id1)).toBe(true);
-    expect(store.has(id2)).toBe(false);
+    expect(store.readHas(id1, undefined)).toBe(true);
+    expect(store.readHas(id2, undefined)).toBe(false);
 
     // [SE1] Copy-on-write snapshot isolation during dispatch
     const calls: string[] = [];
@@ -330,7 +335,9 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
   });
 
   it('[AO4] [AO5] [AO6] [AO7] [AO8] deduplicates after*, guards recursion depth, settles operationComplete, and attributes remote cascades to user', () => {
-    const stickies = store.table(StickyNote);
+    const stickies = store.table(StickyNote, {
+      isEqual: EqualityComparer.forEquatable(),
+    });
     const id1 = stickies.createId('1');
     const log: string[] = [];
 
@@ -436,7 +443,7 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
     expect(() => store.put([new StickyNote(loopId, 'Infinite', 0, 0)])).toThrow(
       'Maximum store update depth exceeded.'
     );
-    expect(store.has(loopId)).toBe(false);
+    expect(store.readHas(loopId, undefined)).toBe(false);
   });
 });
 

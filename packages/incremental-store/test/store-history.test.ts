@@ -59,7 +59,7 @@ describe('Store history, onDidChange, and StoreChangeRecorder (H)', () => {
     const id2 = stickies.createId('2');
 
     const rev0 = context.getRevision();
-    expect(store.getHistory().get()).toBe(0);
+    expect(store.getHistory().read(undefined)).toBe(0);
 
     const allEvents: HistoryEntry<StickyNote>[] = [];
     const remoteOnlyEvents: HistoryEntry<StickyNote>[] = [];
@@ -80,7 +80,7 @@ describe('Store history, onDidChange, and StoreChangeRecorder (H)', () => {
       tx.dispose();
     }
 
-    expect(store.getHistory().get()).toBe(2);
+    expect(store.getHistory().read(undefined)).toBe(2);
     const diffs = store.getHistory().getDiffSince(rev0);
     expect(diffs).not.toBe(RESET_VALUE);
     expect(diffs).toHaveLength(2);
@@ -233,14 +233,14 @@ describe('Store history, onDidChange, and StoreChangeRecorder (H)', () => {
     disposables.add(stickies.onAfterCreate(afterCreateSpy));
 
     store.applyDiff(reverseRecordsDiff(forwardDiff), { runSideEffects: false });
-    expect(store.get(id1)?.getText()).toBe('Original1');
-    expect(store.get(id2)?.getText()).toBe('Original2');
+    expect(store.read(id1, undefined)?.getText()).toBe('Original1');
+    expect(store.read(id2, undefined)?.getText()).toBe('Original2');
     expect(afterCreateSpy).not.toHaveBeenCalled();
 
     // Redo via forwardDiff
     store.applyDiff(forwardDiff);
-    expect(store.get(id1)?.getText()).toBe('Edited1');
-    expect(store.has(id2)).toBe(false);
+    expect(store.read(id1, undefined)?.getText()).toBe('Edited1');
+    expect(store.readHas(id2, undefined)).toBe(false);
   });
 
   it('[H13] [H14] isolates throwing listeners and preserves ordering when a listener writes and disposes itself mid-flush', () => {

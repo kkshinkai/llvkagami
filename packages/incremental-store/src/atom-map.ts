@@ -18,7 +18,7 @@ export interface AtomMapOptions<V = unknown> {
 
   /**
    * Optional custom equality comparator used by per-key value slots when deciding whether a
-   * `set` or `update` changed an entry's value.
+   * `set` or `update` changed an entry's value. Defaults to `EqualityComparer.strict`.
    */
   readonly isEqual?: EqualityComparer<V>;
 }
@@ -45,14 +45,14 @@ function formatKeyName(key: unknown): string {
  * {@link WritableValue} slots bound to an explicit {@link IncrementalContext}.
  *
  * Dependency-tracking semantics:
- * - Untracked reads (`get`, `has`, `getSize`, `entries`, `keys`, `values`, `forEach`,
- *   `[Symbol.iterator]`) never capture dependencies.
- * - Tracked reads (`read`, `readHas`, `readSize`, `readEntries`, `readKeys`, `readValues`,
- *   `readForEach`) subscribe `reader` when defined:
- *   - Reading a **present** key subscribes only to that key's slot, isolating `reader` from
- *     additions, updates, or deletions of other keys.
- *   - Reading an **absent** key subscribes to the map's key-set slot so `reader` is invalidated if
- *     that key is later inserted.
+ * - All read methods (`read`, `readHas`, `readSize`, `readEntries`, `readKeys`, `readValues`,
+ *   `readForEach`, `getOrInsert`, `getOrInsertComputed`) require an explicit
+ *   `reader: IReader | undefined` argument:
+ *   - Passing `undefined` performs an explicit untracked read with zero dependency capture.
+ *   - Passing a live `reader` for a **present** key subscribes only to that key's slot, isolating
+ *     `reader` from additions, updates, or deletions of other keys.
+ *   - Passing a live `reader` for an **absent** key subscribes to the map's key-set slot so
+ *     `reader` is invalidated if that key is later inserted.
  * - Mutations made inside an {@link IncrementalContext} transaction roll back cleanly if the
  *   enclosing transaction aborts.
  *
@@ -65,7 +65,7 @@ function formatKeyName(key: unknown): string {
  * prices.set('banana', 5); // Does not invalidate `appleTaxed`
  * ```
  */
-export class AtomMap<K, V> implements Iterable<[K, V]> {
+export class AtomMap<K, V> {
   public readonly [Symbol.toStringTag]: string = 'AtomMap';
 
   private readonly _context: IncrementalContext;
@@ -127,7 +127,7 @@ export class AtomMap<K, V> implements Iterable<[K, V]> {
    * @internal
    */
   public _getSlotWithoutCapture(key: K): WritableValue<V | UNINITIALIZED> | undefined {
-    return this._slots.get().get(key);
+    return this._slots.read(undefined).get(key);
   }
 
   /**
@@ -137,7 +137,7 @@ export class AtomMap<K, V> implements Iterable<[K, V]> {
     key: K,
     reader: IReader | undefined
   ): WritableValue<V | UNINITIALIZED> | undefined {
-    const slot = this._slots.get().get(key);
+    const slot = this._slots.read(undefined).get(key);
     if (slot === undefined) {
       this._slots.read(reader);
       return undefined;
@@ -146,21 +146,9 @@ export class AtomMap<K, V> implements Iterable<[K, V]> {
   }
 
   /**
-   * Returns the value associated with `key` **without** capturing a dependency, or `undefined` if
-   * `key` is absent.
-   */
-  public get(key: K): V | undefined {
-    const slot = this._slots.get().get(key);
-    if (slot === undefined) {
-      return undefined;
-    }
-    const value = slot.get();
-    return value === UNINITIALIZED ? undefined : value;
-  }
-
-  /**
    * Returns the value associated with `key`, capturing a per-key dependency on `reader` when
-   * `reader` is defined (or a key-set dependency when `key` is currently absent).
+   * `reader` is defined (or a key-set dependency when `key` is currently absent), or performing an
+   * explicit untracked read when `reader` is `undefined`.
    */
   public read(key: K, reader: IReader | undefined): V | undefined {
     const slot = this._readSlot(key, reader);
@@ -172,16 +160,9 @@ export class AtomMap<K, V> implements Iterable<[K, V]> {
   }
 
   /**
-   * Returns `true` if `key` exists in the map **without** capturing a dependency.
-   */
-  public has(key: K): boolean {
-    const slot = this._slots.get().get(key);
-    return slot !== undefined && slot.get() !== UNINITIALIZED;
-  }
-
-  /**
    * Returns `true` if `key` exists in the map, capturing a per-key dependency on `reader` when
-   * `reader` is defined (or a key-set dependency when `key` is currently absent).
+   * `reader` is defined (or a key-set dependency when `key` is currently absent), or performing an
+   * explicit untracked check when `reader` is `undefined`.
    */
   public readHas(key: K, reader: IReader | undefined): boolean {
     const slot = this._readSlot(key, reader);
@@ -192,15 +173,9 @@ export class AtomMap<K, V> implements Iterable<[K, V]> {
   }
 
   /**
-   * Returns the number of live entries in the map **without** capturing a dependency.
-   */
-  public getSize(): number {
-    return this._slots.get().size;
-  }
-
-  /**
    * Returns the number of live entries in the map, subscribing `reader` to key additions and
-   * removals when `reader` is defined.
+   * removals when `reader` is defined, or performing an explicit untracked read when `reader` is
+   * `undefined`.
    */
   public readSize(reader: IReader | undefined): number {
     return this._slots.read(reader).size;
@@ -211,7 +186,7 @@ export class AtomMap<K, V> implements Iterable<[K, V]> {
    * new slot when absent. Returns `this` for chaining.
    */
   public set(key: K, value: V): this {
-    const existingSlot = this._slots.get().get(key);
+    const existingSlot = this._slots.read(undefined).get(key);
     if (existingSlot !== undefined) {
       existingSlot.set(value);
     } else {
@@ -223,19 +198,23 @@ export class AtomMap<K, V> implements Iterable<[K, V]> {
 
   /**
    * Returns the existing value for `key` if present, or inserts `defaultValue` and returns it if
-   * `key` is absent. Subscribes `reader` to `key`'s slot when `reader` is provided.
+   * `key` is absent. Subscribes `reader` to `key`'s slot when `reader` is defined.
    */
-  public getOrInsert(key: K, defaultValue: V, reader?: IReader): V {
+  public getOrInsert(key: K, defaultValue: V, reader: IReader | undefined): V {
     return this.getOrInsertComputed(key, () => defaultValue, reader);
   }
 
   /**
    * Returns the existing value for `key` if present, or invokes `compute(key)`, inserts the
    * computed value, and returns it if `key` is absent. Subscribes `reader` to `key`'s slot when
-   * `reader` is provided.
+   * `reader` is defined.
    */
-  public getOrInsertComputed(key: K, compute: (key: K) => V, reader?: IReader): V {
-    const existingSlot = this._slots.get().get(key);
+  public getOrInsertComputed(
+    key: K,
+    compute: (key: K) => V,
+    reader: IReader | undefined
+  ): V {
+    const existingSlot = this._slots.read(undefined).get(key);
     if (existingSlot !== undefined) {
       const existingValue = existingSlot.read(reader);
       if (existingValue !== UNINITIALIZED) {
@@ -245,7 +224,7 @@ export class AtomMap<K, V> implements Iterable<[K, V]> {
     const nextValue = compute(key);
     this.set(key, nextValue);
     if (reader !== undefined) {
-      this._slots.get().get(key)?.read(reader);
+      this._slots.read(undefined).get(key)?.read(reader);
     }
     return nextValue;
   }
@@ -256,11 +235,11 @@ export class AtomMap<K, V> implements Iterable<[K, V]> {
    * Throws an `Error` if `key` is not present in the map.
    */
   public update(key: K, updater: (value: V) => V): this {
-    const slot = this._slots.get().get(key);
+    const slot = this._slots.read(undefined).get(key);
     if (slot === undefined) {
       throw new Error(`AtomMap: key "${formatKeyName(key)}" not found.`);
     }
-    const currentValue = slot.get();
+    const currentValue = slot.read(undefined);
     if (currentValue === UNINITIALIZED) {
       throw new Error(`AtomMap: key "${formatKeyName(key)}" not found.`);
     }
@@ -273,8 +252,8 @@ export class AtomMap<K, V> implements Iterable<[K, V]> {
    * `key` was absent.
    */
   public delete(key: K): boolean {
-    const slot = this._slots.get().get(key);
-    if (slot === undefined || slot.get() === UNINITIALIZED) {
+    const slot = this._slots.read(undefined).get(key);
+    if (slot === undefined || slot.read(undefined) === UNINITIALIZED) {
       return false;
     }
 
@@ -297,13 +276,13 @@ export class AtomMap<K, V> implements Iterable<[K, V]> {
     const deleted: [K, V][] = [];
     const tx = this._context.joinOrBeginTransaction();
     try {
-      const nextSlots = this._slots.get().withMutations((mutable) => {
+      const nextSlots = this._slots.read(undefined).withMutations((mutable) => {
         for (const key of keys) {
           const slot = mutable.get(key);
           if (slot === undefined) {
             continue;
           }
-          const previousValue = slot.get();
+          const previousValue = slot.read(undefined);
           if (previousValue === UNINITIALIZED) {
             continue;
           }
@@ -327,7 +306,7 @@ export class AtomMap<K, V> implements Iterable<[K, V]> {
    * Removes all entries from the map within a single transaction.
    */
   public clear(): void {
-    const currentSlots = this._slots.get();
+    const currentSlots = this._slots.read(undefined);
     if (currentSlots.size === 0) {
       return;
     }
@@ -344,23 +323,10 @@ export class AtomMap<K, V> implements Iterable<[K, V]> {
   }
 
   /**
-   * Iterates `[key, value]` pairs **without** capturing dependencies. Entries deleted mid-iteration
-   * before being visited are skipped, matching `Map` iteration semantics.
-   */
-  public *entries(): Generator<[K, V], undefined, unknown> {
-    for (const [key, slot] of this._slots.get()) {
-      const value = slot.get();
-      if (value === UNINITIALIZED) {
-        continue;
-      }
-      yield [key, value];
-    }
-    return undefined;
-  }
-
-  /**
    * Iterates `[key, value]` pairs, subscribing `reader` to the key set and each visited entry when
-   * `reader` is defined.
+   * `reader` is defined, or iterating without capturing dependencies when `reader` is `undefined`.
+   * Entries deleted mid-iteration before being visited are skipped, matching `Map` iteration
+   * semantics.
    */
   public *readEntries(reader: IReader | undefined): Generator<[K, V], undefined, unknown> {
     for (const [key, slot] of this._slots.read(reader)) {
@@ -374,49 +340,22 @@ export class AtomMap<K, V> implements Iterable<[K, V]> {
   }
 
   /**
-   * Iterates live keys **without** capturing dependencies.
-   */
-  public *keys(): Generator<K, undefined, unknown> {
-    for (const [key, slot] of this._slots.get()) {
-      if (slot.get() === UNINITIALIZED) {
-        continue;
-      }
-      yield key;
-    }
-    return undefined;
-  }
-
-  /**
    * Iterates live keys, subscribing `reader` to key additions and deletions when `reader` is
-   * defined.
+   * defined, or iterating without capturing dependencies when `reader` is `undefined`.
    */
   public *readKeys(reader: IReader | undefined): Generator<K, undefined, unknown> {
     for (const [key, slot] of this._slots.read(reader)) {
-      if (slot.get() === UNINITIALIZED) {
+      if (slot.read(undefined) === UNINITIALIZED) {
         continue;
       }
       yield key;
-    }
-    return undefined;
-  }
-
-  /**
-   * Iterates live values **without** capturing dependencies.
-   */
-  public *values(): Generator<V, undefined, unknown> {
-    for (const slot of this._slots.get().values()) {
-      const value = slot.get();
-      if (value === UNINITIALIZED) {
-        continue;
-      }
-      yield value;
     }
     return undefined;
   }
 
   /**
    * Iterates live values, subscribing `reader` to the key set and each visited value slot when
-   * `reader` is defined.
+   * `reader` is defined, or iterating without capturing dependencies when `reader` is `undefined`.
    */
   public *readValues(reader: IReader | undefined): Generator<V, undefined, unknown> {
     for (const slot of this._slots.read(reader).values()) {
@@ -430,20 +369,9 @@ export class AtomMap<K, V> implements Iterable<[K, V]> {
   }
 
   /**
-   * Invokes `callbackfn` for every live entry **without** capturing dependencies.
-   */
-  public forEach(
-    callbackfn: (value: V, key: K, map: AtomMap<K, V>) => void,
-    thisArg?: unknown
-  ): void {
-    for (const [key, value] of this.entries()) {
-      callbackfn.call(thisArg, value, key, this);
-    }
-  }
-
-  /**
    * Invokes `callbackfn` for every live entry, subscribing `reader` to the key set and each
-   * visited entry when `reader` is defined.
+   * visited entry when `reader` is defined, or running without capturing dependencies when `reader`
+   * is `undefined`.
    */
   public readForEach(
     reader: IReader | undefined,
@@ -453,13 +381,6 @@ export class AtomMap<K, V> implements Iterable<[K, V]> {
     for (const [key, value] of this.readEntries(reader)) {
       callbackfn.call(thisArg, value, key, this);
     }
-  }
-
-  /**
-   * Default untracked iterator yielding `[key, value]` pairs.
-   */
-  public [Symbol.iterator](): Generator<[K, V], undefined, unknown> {
-    return this.entries();
   }
 
   private _createSlot(key: K, value: V): WritableValue<V | UNINITIALIZED> {

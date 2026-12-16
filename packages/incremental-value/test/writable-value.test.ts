@@ -4,8 +4,10 @@ import {
   Autorun,
   ComputedValue,
   DisposableWritableValue,
+  EqualityComparer,
   IncrementalContext,
   WritableValue,
+  type IEquatable,
 } from '../src/index.js';
 
 describe('the revision clock (EP)', () => {
@@ -79,38 +81,59 @@ describe('equality (EQ)', () => {
     expect(context.getRevision().equals(startRev)).toBe(true);
   });
 
-  it('[EQ1] consults the previous value equals method by default', () => {
-    class Box {
+  it('[EQ1] does not implicitly invoke .equals() unless EqualityComparer.forEquatable is configured', () => {
+    class Box implements IEquatable<Box> {
       public readonly value: number;
       public constructor(value: number) {
         this.value = value;
       }
-      public equals(other: unknown): boolean {
-        return other instanceof Box && other.value === this.value;
+      public equals(other: Box): boolean {
+        return other.value === this.value;
       }
     }
 
     const context = new IncrementalContext();
     const original = new Box(1);
-    const a = new WritableValue(context, original, { name: 'a' });
+    const defaultBox = new WritableValue(context, original, { name: 'defaultBox' });
+    const replacementSameValue = new Box(1);
+    defaultBox.set(replacementSameValue);
+    expect(defaultBox.read(undefined)).toBe(replacementSameValue);
 
-    a.set(new Box(1));
-    expect(a.get()).toBe(original);
+    const equatableBox = new WritableValue(context, original, {
+      name: 'equatableBox',
+      isEqual: EqualityComparer.forEquatable(),
+    });
+    equatableBox.set(new Box(1));
+    expect(equatableBox.read(undefined)).toBe(original);
 
     const different = new Box(2);
-    a.set(different);
-    expect(a.get()).toBe(different);
+    equatableBox.set(different);
+    expect(equatableBox.read(undefined)).toBe(different);
   });
 
-  it('[EQ2] does not consult the new value equals method', () => {
+  it('[EQ2] supports EqualityComparer.forNullable for nullable equatable values', () => {
+    class Box implements IEquatable<Box> {
+      public readonly value: number;
+      public constructor(value: number) {
+        this.value = value;
+      }
+      public equals(other: Box): boolean {
+        return other.value === this.value;
+      }
+    }
+
     const context = new IncrementalContext();
-    const oldValue: { readonly x: number; equals?: () => boolean } = { x: 1 };
-    const newValue = { x: 1, equals: () => true };
+    const initial = new Box(1);
+    const a = new WritableValue<Box | null>(context, initial, {
+      name: 'a',
+      isEqual: EqualityComparer.forNullable(EqualityComparer.forEquatable()),
+    });
 
-    const a = new WritableValue(context, oldValue, { name: 'a' });
-    a.set(newValue);
+    a.set(new Box(1));
+    expect(a.read(undefined)).toBe(initial);
 
-    expect(a.get()).toBe(newValue);
+    a.set(null);
+    expect(a.read(undefined)).toBeNull();
   });
 
   it('[EQ3] uses custom isEqual instead of default equality when provided', () => {
@@ -120,14 +143,14 @@ describe('equality (EQ)', () => {
 
     const a = new WritableValue(context, foo, { name: 'a' });
     a.set(bar);
-    expect(a.get()).toBe(bar);
+    expect(a.read(undefined)).toBe(bar);
 
     const b = new WritableValue(context, foo, {
       name: 'b',
       isEqual: (left, right) => left.hello === right.hello,
     });
     b.set(bar);
-    expect(b.get()).toBe(foo);
+    expect(b.read(undefined)).toBe(foo);
   });
 
   it('[EQ4] makes setting an equal value a complete no-op', () => {
@@ -153,7 +176,7 @@ describe('equality (EQ)', () => {
 
     expect(context.getRevision().equals(startRev)).toBe(true);
     expect(a.getLastChangedRevision().equals(lastChanged)).toBe(true);
-    expect(a.get()).toBe(initial);
+    expect(a.read(undefined)).toBe(initial);
     expect(a.getDiffSince(startRev)).toEqual([]);
     expect(effect).toHaveBeenCalledTimes(1);
 
@@ -165,7 +188,7 @@ describe('WritableValue (A)', () => {
   it('[A1] contains initial data', () => {
     const context = new IncrementalContext();
     const a = new WritableValue(context, 1);
-    expect(a.get()).toBe(1);
+    expect(a.read(undefined)).toBe(1);
     expect(a.getContext()).toBe(context);
   });
 
@@ -173,7 +196,7 @@ describe('WritableValue (A)', () => {
     const context = new IncrementalContext();
     const a = new WritableValue(context, 1);
     a.set(2);
-    expect(a.get()).toBe(2);
+    expect(a.read(undefined)).toBe(2);
   });
 
   it('[A3] set returns the value after the call', () => {
@@ -190,15 +213,15 @@ describe('WritableValue (A)', () => {
 
     a.update((value) => value + 1);
 
-    expect(a.get()).toBe(2);
+    expect(a.read(undefined)).toBe(2);
     expect(context._epoch).toBe(startEpoch + 1);
   });
 
-  it('[A5] get() and read(undefined) return the value without capturing a dependency', () => {
+  it('[A5] read(undefined) returns the value without capturing a dependency', () => {
     const context = new IncrementalContext();
     const a = new WritableValue(context, 1, { name: 'a' });
     const effect = vi.fn(() => {
-      expect(a.get()).toBe(a.read(undefined));
+      expect(a.read(undefined)).toBe(1);
     });
     const sub = new Autorun(context, effect, { name: 'r' });
 
@@ -217,7 +240,7 @@ describe('WritableValue (A)', () => {
 
     a.set(2);
 
-    expect(b.get()).toBe(10);
+    expect(b.read(undefined)).toBe(10);
     expect(b.getLastChangedRevision().compareTo(a.getLastChangedRevision())).toBe(-1);
   });
 });

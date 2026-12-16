@@ -1,5 +1,3 @@
-import type { IEquatable } from '@llvkagami/incremental-value';
-
 /**
  * Branded string primary key uniquely identifying a record of type `R` inside a {@link Store}.
  *
@@ -26,8 +24,10 @@ export type RecordId<R extends IRecord<string, any> = IRecord<string, any>> = st
  * is attached to records. Callers must treat stored records as immutable values and replace records
  * with new instances on update.
  *
- * Records that implement {@link IEquatable} participate in value-based change deduplication across
- * `Store.put`, `RecordsDiff` squashing, and `afterChange` side-effect filtering.
+ * By default, `Store.put`, `RecordsDiff` squashing, and `afterChange` deduplicate records by strict
+ * reference identity (`EqualityComparer.strict`). Register a per-table `EqualityComparer<S>` via
+ * `store.table(RecordClass, { isEqual: EqualityComparer.forEquatable() })` to enable value-based
+ * deduplication across distinct instances of that record type.
  *
  * @example
  * ```ts
@@ -108,45 +108,4 @@ export function resolveRecordType<S extends AnyRecord>(
   target: RecordClass<S> | S['type']
 ): S['type'] {
   return typeof target === 'string' ? target : target.type;
-}
-
-/**
- * Unified equality check matching `@llvkagami/incremental-value`:
- * `===`, `Object.is` (for `NaN`), and `a.equals(b)` when `a` implements `IEquatable`.
- *
- * @internal
- */
-export function areValuesEqual(a: unknown, b: unknown): boolean {
-  return (
-    a === b ||
-    Object.is(a, b) ||
-    Boolean(
-      a !== null &&
-        b !== null &&
-        typeof a === 'object' &&
-        typeof b === 'object' &&
-        typeof (a as Partial<IEquatable<unknown>>).equals === 'function' &&
-        (a as IEquatable<unknown>).equals(b)
-    )
-  );
-}
-
-/**
- * Shallow array equality check consulting {@link areValuesEqual} per element.
- *
- * @internal
- */
-export function areArraysShallowEqual<T>(a: readonly T[], b: readonly T[]): boolean {
-  if (a === b) {
-    return true;
-  }
-  if (a.length !== b.length) {
-    return false;
-  }
-  for (let i = 0; i < a.length; i++) {
-    if (!areValuesEqual(a[i], b[i])) {
-      return false;
-    }
-  }
-  return true;
 }

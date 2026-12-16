@@ -42,6 +42,7 @@ export type {
   CreateComputedCacheOptions,
   IComputedCache,
   StoreQueryOptions,
+  StoreTableOptions,
 } from './store-table.js';
 export { Store, StoreChangeRecorder, StoreTransaction } from './store.js';
 export type {

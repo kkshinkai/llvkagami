@@ -1,6 +1,7 @@
 import {
   Autorun,
   ComputedValue,
+  EqualityComparer,
   IncrementalContext,
   type IEquatable,
 } from '@llvkagami/incremental-value';
@@ -162,7 +163,7 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
   });
 
   it('[S1] [S2] coexists with immutable classes and plain objects without freezing or wrapping', () => {
-    expect(store.allRecords()).toEqual([]);
+    expect(store.readAllRecords(undefined)).toEqual([]);
 
     const noteId = Store.createId(StickyNote, '1');
     const note = new StickyNote(noteId, 'First', 100, 200);
@@ -176,16 +177,22 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
     const seeded = disposables.add(
       new Store<BoardRecord>(context, { initialRecords: [note, grid] })
     );
-    expect(seeded.allRecords()).toEqual([note, grid]);
+    expect(seeded.readAllRecords(undefined)).toEqual([note, grid]);
     // Direct instance identity preserved (no wrapper envelope, no Object.freeze forced)
-    expect(seeded.get(noteId)).toBe(note);
-    expect(seeded.get(noteId) instanceof StickyNote).toBe(true);
-    expect(Object.isFrozen(seeded.get(noteId))).toBe(false);
-    expect(seeded.get(grid.id)).toBe(grid);
+    expect(seeded.read(noteId, undefined)).toBe(note);
+    expect(seeded.read(noteId, undefined) instanceof StickyNote).toBe(true);
+    expect(Object.isFrozen(seeded.read(noteId, undefined))).toBe(false);
+    expect(seeded.read(grid.id, undefined)).toBe(grid);
   });
 
-  it('[S2] [S3] [S4] [S5] put, update, remove, clear, and IEquatable no-op deduplication', () => {
-    const stickies = store.table(StickyNote);
+  it('[S2] [S3] [S4] [S5] put, update, remove, clear, and explicit per-table EqualityComparer deduplication', () => {
+    const stickies = store.table(StickyNote, {
+      isEqual: EqualityComparer.forEquatable(),
+    });
+    expect(() =>
+      store.table(StickyNote, { isEqual: (a, b) => a.id === b.id })
+    ).toThrow('already configured with a different isEqual comparer');
+
     const id1 = stickies.createId('1');
     const id2 = stickies.createId('2');
     const n1 = new StickyNote(id1, 'A', 0, 0);
@@ -196,13 +203,25 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
 
     store.put([n1, n2]);
     expect(changes).toHaveLength(1);
-    expect(store.get(id1)).toBe(n1);
-    expect(store.has(id2)).toBe(true);
+    expect(store.read(id1, undefined)).toBe(n1);
+    expect(store.readHas(id2, undefined)).toBe(true);
 
-    // Putting an identical reference or an IEquatable-equal StickyNote is a complete no-op (S3)
+    // Putting an identical reference or an equal StickyNote on a table configured with
+    // `EqualityComparer.forEquatable()` is a complete no-op (S3)
     store.put([n1, new StickyNote(id1, 'A', 0, 0)]);
     expect(changes).toHaveLength(1);
-    expect(store.get(id1)).toBe(n1);
+    expect(store.read(id1, undefined)).toBe(n1);
+
+    // Without table-level `isEqual`, Arrow defaults to strict reference equality
+    const arrows = store.table(Arrow);
+    const arrowId = arrows.createId('a1');
+    const a1 = new Arrow(arrowId, id1, id2);
+    const a1Clone = new Arrow(arrowId, id1, id2);
+    store.put([a1]);
+    expect(changes).toHaveLength(2);
+    store.put([a1Clone]);
+    expect(changes).toHaveLength(3);
+    expect(store.read(arrowId, undefined)).toBe(a1Clone);
 
     // update returns true for existing records and false for missing records without logging
     const errorSpy = vi.spyOn(console, 'error');
@@ -211,24 +230,24 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
     errorSpy.mockRestore();
 
     expect(store.update(id1, (n) => n.withText('A2'))).toBe(true);
-    expect(store.get(id1)?.getText()).toBe('A2');
-    expect(changes).toHaveLength(2);
+    expect(store.read(id1, undefined)?.getText()).toBe('A2');
+    expect(changes).toHaveLength(4);
 
     // Removing missing ID produces no history entry (S5)
     store.remove([stickies.createId('missing')]);
-    expect(changes).toHaveLength(2);
+    expect(changes).toHaveLength(4);
 
     store.remove([id1]);
-    expect(store.has(id1)).toBe(false);
-    expect(store.has(id2)).toBe(true);
-    expect(changes).toHaveLength(3);
+    expect(store.readHas(id1, undefined)).toBe(false);
+    expect(store.readHas(id2, undefined)).toBe(true);
+    expect(changes).toHaveLength(5);
 
     store.clear();
-    expect(store.allRecords()).toEqual([]);
-    expect(changes).toHaveLength(4);
+    expect(store.readAllRecords(undefined)).toEqual([]);
+    expect(changes).toHaveLength(6);
   });
 
-  it('[S6] [S11] tracked read/readHas vs untracked get/has, and non-capturing put/remove', () => {
+  it('[S6] [S11] tracked read(id, reader) vs untracked read(id, undefined), and non-capturing put/remove', () => {
     const stickies = store.table(StickyNote);
     const id1 = stickies.createId('1');
     const id2 = stickies.createId('2');
@@ -245,9 +264,9 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
     disposables.add(
       new Autorun(context, () => {
         untrackedRuns++;
-        void store.get(id1);
-        void store.has(id1);
-        void store.allRecords();
+        void store.read(id1, undefined);
+        void store.readHas(id1, undefined);
+        void store.readAllRecords(undefined);
       })
     );
 
@@ -273,7 +292,9 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
   });
 
   it('[S12] folds repeated IDs within a single put call', () => {
-    const stickies = store.table(StickyNote);
+    const stickies = store.table(StickyNote, {
+      isEqual: EqualityComparer.forEquatable(),
+    });
     const id1 = stickies.createId('1');
     const id2 = stickies.createId('2');
     const initial1 = new StickyNote(id1, 'Start', 0, 0);
@@ -296,13 +317,13 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
     expect((recorded[1].changes.added[id2] as StickyNote).getText()).toBe('Final');
     expect(recorded[1].changes.updated).toEqual({});
 
-    // Changed and changed back to an IEquatable-equal value within one put records nothing
-    const current1 = store.get(id1)!;
+    // Changed and changed back to a table-equal value within one put records nothing
+    const current1 = store.read(id1, undefined)!;
     afterChange.mockClear();
     store.put([current1.withText('Transient'), new StickyNote(id1, 'End', 0, 0)]);
     expect(recorded).toHaveLength(2);
     expect(afterChange).not.toHaveBeenCalled();
-    expect(store.get(id1)).toBe(current1);
+    expect(store.read(id1, undefined)).toBe(current1);
   });
 
   it('supports nested StoreTransaction independent savepoint rollback of data and after* hooks', () => {
@@ -326,13 +347,13 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
       try {
         store.put([new StickyNote(idInnerRolledBack, 'RolledBack', 10, 10)]);
         store.update(idOuter, (n) => n.withText('CorruptedByInner'));
-        expect(store.has(idInnerRolledBack)).toBe(true);
+        expect(store.readHas(idInnerRolledBack, undefined)).toBe(true);
       } finally {
         innerAborted.dispose();
       }
 
-      expect(store.has(idInnerRolledBack)).toBe(false);
-      expect(store.get(idOuter)?.getText()).toBe('Outer');
+      expect(store.readHas(idInnerRolledBack, undefined)).toBe(false);
+      expect(store.read(idOuter, undefined)?.getText()).toBe('Outer');
 
       // Inner transaction #2 commits into outerTx
       const innerCommitted = store.beginTransaction();
@@ -384,7 +405,7 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
       areResultsEqual: (a, b) => a.dx === b.dx && a.dy === b.dy,
     });
 
-    expect(vectorCache.get(a1Id)).toBeUndefined();
+    expect(vectorCache.read(a1Id, undefined)).toBeUndefined();
     expect(vectorDerive).not.toHaveBeenCalled();
 
     // Observe `vectorCache.read(a1Id, reader)` BEFORE `a1Id` exists
@@ -399,8 +420,8 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
     // Insert arrow -> Autorun wakes up
     store.put([new Arrow(a1Id, n1Id, n2Id)]);
     expect(observedVectors).toEqual([undefined, { dx: 100, dy: 200 }]);
-    const cachedRef = vectorCache.get(a1Id);
-    expect(vectorCache.get(a1Id)).toBe(cachedRef);
+    const cachedRef = vectorCache.read(a1Id, undefined);
+    expect(vectorCache.read(a1Id, undefined)).toBe(cachedRef);
     expect(vectorDerive).toHaveBeenCalledTimes(1);
 
     // Move both endpoints by equal offset (+5, +5): dx/dy unchanged -> areResultsEqual keeps reference!
@@ -413,7 +434,7 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
       tx.dispose();
     }
     expect(vectorDerive).toHaveBeenCalledTimes(2);
-    expect(vectorCache.get(a1Id)).toBe(cachedRef);
+    expect(vectorCache.read(a1Id, undefined)).toBe(cachedRef);
     expect(observedVectors).toHaveLength(2);
 
     // Move target note -> vector updates

@@ -1,4 +1,4 @@
-import type { IEquatable } from '@llvkagami/incremental-value';
+import { EqualityComparer, type IEquatable } from '@llvkagami/incremental-value';
 import { describe, expect, it } from 'vitest';
 import {
   createEmptyRecordsDiff,
@@ -95,12 +95,23 @@ describe('RecordsDiff (D)', () => {
       ])
     ).toEqual(makeDiff({}, { [v1.id]: [v1, v3] }));
 
-    // update -> update back to IEquatable original => cancels out
+    // By default (strict reference equality), distinct instances stay in `updated`
     expect(
       squashRecordDiffs([
         makeDiff({}, { [v1.id]: [v1, v2] }),
         makeDiff({}, { [v1.id]: [v2, v1Clone] }),
       ])
+    ).toEqual(makeDiff({}, { [v1.id]: [v1, v1Clone] }));
+
+    // With explicit `isEqual: EqualityComparer.forEquatable()`, value-equal instances cancel out
+    expect(
+      squashRecordDiffs(
+        [
+          makeDiff({}, { [v1.id]: [v1, v2] }),
+          makeDiff({}, { [v1.id]: [v2, v1Clone] }),
+        ],
+        { isEqual: EqualityComparer.forEquatable() }
+      )
     ).toEqual(createEmptyRecordsDiff());
 
     // update -> remove => remove(initialFrom)
@@ -116,9 +127,11 @@ describe('RecordsDiff (D)', () => {
       squashRecordDiffs([makeDiff({}, {}, { [v1.id]: v1 }), makeDiff({ [v1.id]: v2 })])
     ).toEqual(makeDiff({}, { [v1.id]: [v1, v2] }));
 
-    // remove -> add IEquatable-equal class instance => cancels out
+    // remove -> add IEquatable-equal class instance with explicit comparer => cancels out
     expect(
-      squashRecordDiffs([makeDiff({}, {}, { [v1.id]: v1 }), makeDiff({ [v1.id]: v1Clone })])
+      squashRecordDiffs([makeDiff({}, {}, { [v1.id]: v1 }), makeDiff({ [v1.id]: v1Clone })], {
+        isEqual: EqualityComparer.forEquatable(),
+      })
     ).toEqual(createEmptyRecordsDiff());
   });
 

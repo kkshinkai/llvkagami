@@ -23,6 +23,7 @@ Both immutable `class` instances and immutable plain objects implementing `IReco
 ```ts
 import {
   Autorun,
+  EqualityComparer,
   IncrementalContext,
   type IEquatable,
 } from '@llvkagami/incremental-value';
@@ -60,7 +61,9 @@ class StickyNote implements IRecord<'sticky', RecordId<StickyNote>>, IEquatable<
 
 const context = new IncrementalContext();
 const store = new Store<StickyNote>(context);
-const stickies = store.table(StickyNote);
+const stickies = store.table(StickyNote, {
+  isEqual: EqualityComparer.forEquatable(),
+});
 const byColor = stickies.index((note) => note.getColor());
 const yellowNotes = stickies.records(() => byColor.eq('yellow'));
 

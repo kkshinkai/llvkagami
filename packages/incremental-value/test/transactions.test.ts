@@ -41,7 +41,7 @@ describe('IncrementalContext transactions (T1–T10, EP6)', () => {
       expect(observedName).toBe('John Doe');
 
       lastName.set('Jones');
-      expect(fullName.get()).toBe('Wilbur Jones');
+      expect(fullName.read(undefined)).toBe('Wilbur Jones');
       expect(numTimesComputed).toBe(2);
       expect(numTimesReacted).toBe(1);
       expect(observedName).toBe('John Doe');
@@ -55,7 +55,7 @@ describe('IncrementalContext transactions (T1–T10, EP6)', () => {
     expect(context.isInTransaction()).toBe(false);
     expect(numTimesComputed).toBe(3);
     expect(numTimesReacted).toBe(2);
-    expect(fullName.get()).toBe('John Doe');
+    expect(fullName.read(undefined)).toBe('John Doe');
     expect(observedName).toBe('John Doe');
     sub.dispose();
   });
@@ -86,7 +86,7 @@ describe('IncrementalContext transactions (T1–T10, EP6)', () => {
       }
     }).toThrow('blah');
 
-    expect(a.get()).toBe('a');
+    expect(a.read(undefined)).toBe('a');
 
     const runEarlyReturn = (): string => {
       const tx = context.beginTransaction();
@@ -99,7 +99,7 @@ describe('IncrementalContext transactions (T1–T10, EP6)', () => {
     };
 
     expect(runEarlyReturn()).toBe('early');
-    expect(a.get()).toBe('a');
+    expect(a.read(undefined)).toBe('a');
   });
 
   it('[T7] nested transactions roll back independently and fold committed baselines into parent', () => {
@@ -136,8 +136,8 @@ describe('IncrementalContext transactions (T1–T10, EP6)', () => {
       outer.dispose();
     }
 
-    expect(atomA.get()).toBe(1);
-    expect(atomB.get()).toBe(-1);
+    expect(atomA.read(undefined)).toBe(1);
+    expect(atomB.read(undefined)).toBe(-1);
 
     const outer2 = context.beginTransaction();
     try {
@@ -153,7 +153,7 @@ describe('IncrementalContext transactions (T1–T10, EP6)', () => {
       outer2.dispose();
     }
 
-    expect(atomA.get()).toBe(1);
+    expect(atomA.read(undefined)).toBe(1);
   });
 
   it('[T7] an outer rollback undoes an inner transaction committed during the reaction phase', () => {
@@ -183,8 +183,8 @@ describe('IncrementalContext transactions (T1–T10, EP6)', () => {
     });
 
     trigger.set(1);
-    expect(a.get()).toBe('a');
-    expect(b.get()).toBe('b');
+    expect(a.read(undefined)).toBe('a');
+    expect(b.read(undefined)).toBe('b');
     sub.dispose();
   });
 
@@ -212,13 +212,13 @@ describe('IncrementalContext transactions (T1–T10, EP6)', () => {
       } catch (err: any) {
         expect(err.message).toBe('inner');
       }
-      expect(a.get()).toBe('c');
+      expect(a.read(undefined)).toBe('c');
       outer.commit();
     } finally {
       outer.dispose();
     }
 
-    expect(a.get()).toBe('c');
+    expect(a.read(undefined)).toBe('c');
   });
 
   it('[T10] throws Transaction boundaries overlap if an outer transaction settles before an inner one', () => {

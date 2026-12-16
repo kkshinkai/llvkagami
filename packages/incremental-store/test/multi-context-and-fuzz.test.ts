@@ -1,5 +1,6 @@
 import {
   ComputedValue,
+  EqualityComparer,
   IncrementalContext,
   Reaction,
   RESET_VALUE,
@@ -116,15 +117,15 @@ describe('Multi-IncrementalContext isolation', () => {
       const indexA = authorsA.index((a) => a.getName());
       const cacheA = authorsA.createComputedCache('upper', (a) => a.getName().toUpperCase());
 
-      // Untracked `.get()` works freely across contexts
+      // Untracked `read(..., undefined)` works freely across contexts
       const untrackedFromB = new ComputedValue(ctxB, () => ({
-        fromMap: mapA.get('k'),
-        fromSet: setA.has('v'),
-        fromStore: storeA.get(aId)?.getName(),
-        fromIndex: indexA.get().get('Le Guin')?.size,
-        fromCache: cacheA.get(aId),
+        fromMap: mapA.read('k', undefined),
+        fromSet: setA.readHas('v', undefined),
+        fromStore: storeA.read(aId, undefined)?.getName(),
+        fromIndex: indexA.read(undefined).get('Le Guin')?.size,
+        fromCache: cacheA.read(aId, undefined),
       }));
-      expect(untrackedFromB.get()).toEqual({
+      expect(untrackedFromB.read(undefined)).toEqual({
         fromMap: 1,
         fromSet: true,
         fromStore: 'Le Guin',
@@ -133,28 +134,28 @@ describe('Multi-IncrementalContext isolation', () => {
       });
 
       // Tracked reads with a `reader` belonging to `ctxB` fail immediately!
-      expect(() => new ComputedValue(ctxB, (reader) => mapA.read('k', reader)).get()).toThrow(
-        'IncrementalContext'
-      );
       expect(() =>
-        new ComputedValue(ctxB, (reader) => mapA.read('missing', reader)).get()
+        new ComputedValue(ctxB, (reader) => mapA.read('k', reader)).read(undefined)
       ).toThrow('IncrementalContext');
-      expect(() => new ComputedValue(ctxB, (reader) => setA.readHas('v', reader)).get()).toThrow(
-        'IncrementalContext'
-      );
-      expect(() => new ComputedValue(ctxB, (reader) => storeA.read(aId, reader)).get()).toThrow(
-        'IncrementalContext'
-      );
-      expect(() => new ComputedValue(ctxB, (reader) => indexA.read(reader)).get()).toThrow(
-        'IncrementalContext'
-      );
-      expect(() => new ComputedValue(ctxB, (reader) => cacheA.read(aId, reader)).get()).toThrow(
-        'IncrementalContext'
-      );
+      expect(() =>
+        new ComputedValue(ctxB, (reader) => mapA.read('missing', reader)).read(undefined)
+      ).toThrow('IncrementalContext');
+      expect(() =>
+        new ComputedValue(ctxB, (reader) => setA.readHas('v', reader)).read(undefined)
+      ).toThrow('IncrementalContext');
+      expect(() =>
+        new ComputedValue(ctxB, (reader) => storeA.read(aId, reader)).read(undefined)
+      ).toThrow('IncrementalContext');
+      expect(() =>
+        new ComputedValue(ctxB, (reader) => indexA.read(reader)).read(undefined)
+      ).toThrow('IncrementalContext');
+      expect(() =>
+        new ComputedValue(ctxB, (reader) => cacheA.read(aId, reader)).read(undefined)
+      ).toThrow('IncrementalContext');
 
       // Using `indexA` (from `storeA`) inside `authorsB.exec(...)` or `authorsB.ids(...)` throws!
       expect(() => authorsB.exec(indexA.eq('Le Guin'))).toThrow('different IncrementalContext');
-      expect(() => authorsB.ids(() => indexA.eq('Le Guin')).get()).toThrow(
+      expect(() => authorsB.ids(() => indexA.eq('Le Guin')).read(undefined)).toThrow(
         'different IncrementalContext'
       );
 
@@ -173,8 +174,8 @@ describe('Multi-IncrementalContext isolation', () => {
         txA.dispose();
       }
 
-      expect(storeA.get(aId)?.getName()).toBe('Le Guin');
-      expect(storeB.get(aId)?.getName()).toBe('CommittedB');
+      expect(storeA.read(aId, undefined)?.getName()).toBe('Le Guin');
+      expect(storeB.read(aId, undefined)?.getName()).toBe('CommittedB');
     } finally {
       disposables.dispose();
     }
@@ -270,8 +271,12 @@ function runFuzzSeed(seed: number, includeRollbacks: boolean): void {
   const context = new IncrementalContext();
   const store = new Store<LibraryRecord>(context);
   try {
-    const authors = store.table(Author);
-    const books = store.table(Book);
+    const authors = store.table(Author, {
+      isEqual: EqualityComparer.forEquatable(),
+    });
+    const books = store.table(Book, {
+      isEqual: EqualityComparer.forEquatable(),
+    });
 
     const authorNameIndex = authors.index((a) => a.getName());
     const bookAuthorIdIndex = books.index((b) => b.getAuthorId());
@@ -279,7 +284,7 @@ function runFuzzSeed(seed: number, includeRollbacks: boolean): void {
 
     // Referential integrity cascade: deleting an author removes their books
     authors.onBeforeDelete((author) => {
-      const authoredBookIds = bookAuthorIdIndex.get().get(author.id);
+      const authoredBookIds = bookAuthorIdIndex.read(undefined).get(author.id);
       if (authoredBookIds !== undefined && authoredBookIds.size > 0) {
         store.remove([...authoredBookIds]);
       }
@@ -344,9 +349,11 @@ function runFuzzSeed(seed: number, includeRollbacks: boolean): void {
 
     const performSingleRandomMutation = (): void => {
       const liveAuthors = store
-        .allRecords()
+        .readAllRecords(undefined)
         .filter((r): r is Author => r.type === Author.type);
-      const liveBooks = store.allRecords().filter((r): r is Book => r.type === Book.type);
+      const liveBooks = store
+        .readAllRecords(undefined)
+        .filter((r): r is Book => r.type === Book.type);
 
       const category = Math.floor(rand() * 3);
       if (category === 0 && liveAuthors.length > 0) {
@@ -357,7 +364,7 @@ function runFuzzSeed(seed: number, includeRollbacks: boolean): void {
             rand() < 0.3
               ? [...deletedPool].find(
                   (r): r is Book =>
-                    r.type === Book.type && store.has(r.getAuthorId())
+                    r.type === Book.type && store.readHas(r.getAuthorId(), undefined)
                 )
               : undefined;
           if (recycled !== undefined) {
@@ -431,9 +438,9 @@ function runFuzzSeed(seed: number, includeRollbacks: boolean): void {
           performSingleRandomMutation();
           if (rand() < 0.5) {
             // Read mid-transaction before rolling back to exercise QH4!
-            authorNameIndex.get();
-            booksByAuthorQuery.get();
-            authorIdsNotNameQuery.get();
+            authorNameIndex.read(undefined);
+            booksByAuthorQuery.read(undefined);
+            authorIdsNotNameQuery.read(undefined);
           }
           if (rand() < 0.6) {
             tx.abort();
@@ -450,11 +457,11 @@ function runFuzzSeed(seed: number, includeRollbacks: boolean): void {
       if (rand() > 0.5) {
         checker.execute();
 
-        const freshAuthorNameIdx = authors.index((a) => a.getName()).get();
-        const freshBookAuthorIdx = books.index((b) => b.getAuthorId()).get();
+        const freshAuthorNameIdx = authors.index((a) => a.getName()).read(undefined);
+        const freshBookAuthorIdx = books.index((b) => b.getAuthorId()).read(undefined);
 
-        expect(authorNameIndex.get()).toEqual(freshAuthorNameIdx);
-        expect(bookAuthorIdIndex.get()).toEqual(freshBookAuthorIdx);
+        expect(authorNameIndex.read(undefined)).toEqual(freshAuthorNameIdx);
+        expect(bookAuthorIdIndex.read(undefined)).toEqual(freshBookAuthorIdx);
 
         if (!includeRollbacks) {
           expect(
@@ -469,32 +476,32 @@ function runFuzzSeed(seed: number, includeRollbacks: boolean): void {
         }
 
         const expectedBooksByAuthor = store
-          .allRecords()
+          .readAllRecords(undefined)
           .filter(
             (r): r is Book =>
-              r.type === Book.type && r.getAuthorId() === authorIdParam.get()
+              r.type === Book.type && r.getAuthorId() === authorIdParam.read(undefined)
           )
           .sort(bookIdSort);
         expect([...latestBooksByAuthor].sort(bookIdSort)).toEqual(expectedBooksByAuthor);
-        expect([...books.exec(bookAuthorIdIndex.eq(authorIdParam.get()))].sort(bookIdSort)).toEqual(
-          expectedBooksByAuthor
-        );
+        expect(
+          [...books.exec(bookAuthorIdIndex.eq(authorIdParam.read(undefined)))].sort(bookIdSort)
+        ).toEqual(expectedBooksByAuthor);
 
         const expectedBooksByTitle = store
-          .allRecords()
+          .readAllRecords(undefined)
           .filter(
             (r): r is Book =>
-              r.type === Book.type && r.getTitle() === bookTitleParam.get()
+              r.type === Book.type && r.getTitle() === bookTitleParam.read(undefined)
           )
           .sort(bookIdSort);
         expect([...latestBooksByTitle].sort(bookIdSort)).toEqual(expectedBooksByTitle);
 
         const expectedAuthorsNotName = new Set(
           store
-            .allRecords()
+            .readAllRecords(undefined)
             .filter(
               (r): r is Author =>
-                r.type === Author.type && r.getName() !== authorNameParam.get()
+                r.type === Author.type && r.getName() !== authorNameParam.read(undefined)
             )
             .map((a) => a.id)
         );

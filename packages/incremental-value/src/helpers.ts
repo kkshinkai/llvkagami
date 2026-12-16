@@ -27,22 +27,6 @@ export function getParentEpoch(child: GraphChildNode, index: number): number {
 }
 
 /**
- * Default change-detection equality: `===`, then `Object.is` (matching `NaN` with `NaN`), then
- * `a.equals(b)` if the previous value `a` defines a callable `equals` method.
- *
- * Asymmetric by design: only the previous value's `equals` method is consulted.
- *
- * @internal
- */
-export function equals(a: any, b: any): boolean {
-  return (
-    a === b ||
-    Object.is(a, b) ||
-    Boolean(a && b && typeof a.equals === 'function' && a.equals(b))
-  );
-}
-
-/**
  * Returns `true` if any parent in `child._parents` changed since `child` recorded its epoch.
  * Stops at the first changed parent without refreshing subsequent parents.
  *

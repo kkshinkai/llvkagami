@@ -16,21 +16,19 @@ describe('AtomSet (AS)', () => {
     disposables.dispose();
   });
 
-  it('[AS1] add, has, delete, deleteMany, clear, getSize, iterators, and forEach work', () => {
+  it('[AS1] add, readHas(undefined), delete, deleteMany, clear, readSize(undefined), iterators, and readForEach work', () => {
     const set = new AtomSet<string>(context, ['a', 'b']);
     expect(Object.prototype.toString.call(set)).toBe('[object AtomSet]');
-    expect(set.getSize()).toBe(2);
-    expect(set.has('a')).toBe(true);
-    expect(set.has('missing')).toBe(false);
+    expect(set.readSize(undefined)).toBe(2);
+    expect(set.readHas('a', undefined)).toBe(true);
+    expect(set.readHas('missing', undefined)).toBe(false);
 
     expect(set.add('c')).toBe(set);
     expect(set.add('a')).toBe(set);
-    expect(set.getSize()).toBe(3);
+    expect(set.readSize(undefined)).toBe(3);
 
-    expect(Array.from(set.keys())).toEqual(['a', 'b', 'c']);
-    expect(Array.from(set.values())).toEqual(['a', 'b', 'c']);
-    expect(Array.from(set)).toEqual(['a', 'b', 'c']);
-    expect(Array.from(set.entries())).toEqual([
+    expect(Array.from(set.readValues(undefined))).toEqual(['a', 'b', 'c']);
+    expect(Array.from(set.readEntries(undefined))).toEqual([
       ['a', 'a'],
       ['b', 'b'],
       ['c', 'c'],
@@ -38,11 +36,15 @@ describe('AtomSet (AS)', () => {
 
     const thisArg = { marker: 1 };
     const seen: [string, string][] = [];
-    set.forEach(function (this: typeof thisArg, v1, v2, owner) {
-      expect(this).toBe(thisArg);
-      expect(owner).toBe(set);
-      seen.push([v1, v2]);
-    }, thisArg);
+    set.readForEach(
+      undefined,
+      function (this: typeof thisArg, v1, v2, owner) {
+        expect(this).toBe(thisArg);
+        expect(owner).toBe(set);
+        seen.push([v1, v2]);
+      },
+      thisArg
+    );
     expect(seen).toEqual([
       ['a', 'a'],
       ['b', 'b'],
@@ -52,10 +54,10 @@ describe('AtomSet (AS)', () => {
     expect(set.delete('a')).toBe(true);
     expect(set.delete('a')).toBe(false);
     expect(set.deleteMany(['b', 'missing'])).toEqual(['b']);
-    expect(set.getSize()).toBe(1);
+    expect(set.readSize(undefined)).toBe(1);
 
     set.clear();
-    expect(set.getSize()).toBe(0);
+    expect(set.readSize(undefined)).toBe(0);
   });
 
   it('[AS2] readHas, readSize, and readValues track dependencies accurately', () => {

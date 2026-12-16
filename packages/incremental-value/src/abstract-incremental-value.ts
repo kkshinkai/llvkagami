@@ -2,17 +2,18 @@ import { Emitter, type Event } from '@llvkagami/event';
 import type { DisposableStore, IDisposable } from '@llvkagami/lifecycle';
 import { ArraySet } from './array-set.js';
 import { GLOBAL_START_EPOCH, RESET_VALUE } from './constants.js';
-import { attach, detach, equals } from './helpers.js';
+import { attach, detach } from './helpers.js';
 import { Revision, type IncrementalContext } from './incremental-context.js';
 import { Autorun, Reaction } from './reaction.js';
-import type {
-  GraphChildNode,
-  GraphEffectNode,
-  GraphParentNode,
-  IIncrementalValue,
-  IIncrementalValueWithDiff,
-  IReader,
-  ValueOptions,
+import {
+  EqualityComparer,
+  type GraphChildNode,
+  type GraphEffectNode,
+  type GraphParentNode,
+  type IIncrementalValue,
+  type IIncrementalValueWithDiff,
+  type IReader,
+  type ValueOptions,
 } from './types.js';
 
 type ComputedFactory = <T>(
@@ -98,8 +99,8 @@ class KeepAliveObserverNode implements GraphEffectNode, IDisposable {
  *
  * Encapsulates internal dependency-graph child sets and context ownership while providing standard
  * implementations of:
- * - {@link read} and {@link readDiff} (delegating to `reader` when defined, or untracked `get()`
- *   when `reader` is `undefined`).
+ * - {@link read} and {@link readDiff} (delegating to `reader` when defined, or performing an
+ *   explicit untracked evaluation when `reader` is `undefined`).
  * - {@link getDiffSince} and {@link getLastChangedRevision} with cross-context validation.
  * - {@link toEvent} and {@link toEventLight} backed by `@llvkagami/event`.
  * - {@link keepObserved}, {@link recomputeInitiallyAndOnChange}, {@link map}, and {@link flatten}
@@ -144,7 +145,6 @@ export abstract class AbstractIncrementalValue<T, TDiff = unknown>
   }
 
   public abstract getName(): string;
-  public abstract get(): T;
 
   /** @internal */
   public _getLastChangedEpoch(): number {
@@ -152,20 +152,21 @@ export abstract class AbstractIncrementalValue<T, TDiff = unknown>
   }
 
   /** @internal */
-  public _evaluateWithoutCapture(_ignoreErrors?: boolean): T {
-    return this.get();
-  }
+  public abstract _evaluateWithoutCapture(ignoreErrors?: boolean): T;
 
   /** @internal */
   public _getDiffSinceWithoutCapture(_epoch: number): RESET_VALUE | TDiff[] {
     return RESET_VALUE;
   }
 
+  // NOTE(2026-12-16): `read(reader: IReader | undefined)` intentionally replaces a zero-argument
+  // `get()` method. Requiring explicit `undefined` makes every untracked read intentional at the
+  // call site while letting tracked helpers pass `reader` straight through without branching.
   public read(reader: IReader | undefined): T {
     if (reader !== undefined) {
       return reader.read(this);
     }
-    return this.get();
+    return this._evaluateWithoutCapture(false);
   }
 
   public readDiff(reader: IReader): RESET_VALUE | TDiff[] {
@@ -337,7 +338,7 @@ export abstract class AbstractIncrementalValue<T, TDiff = unknown>
   }
 
   protected _isEqualForEvent(a: T, b: T): boolean {
-    return equals(a, b);
+    return EqualityComparer.strict(a, b);
   }
 
   protected _onFirstChildAdded(): void {}

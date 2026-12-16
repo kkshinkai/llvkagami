@@ -49,7 +49,7 @@ class ViewportModel extends AbstractDisposable {
     );
   }
 
-  public readScaledX(reader?: IReader): number {
+  public readScaledX(reader: IReader | undefined): number {
     return this._scaledX.read(reader);
   }
 
@@ -57,7 +57,7 @@ class ViewportModel extends AbstractDisposable {
     const tx = this._context.beginTransaction();
     try {
       this._x.set(x);
-      if (zoom < ViewportModel.MIN_ZOOM.get()) {
+      if (zoom < ViewportModel.MIN_ZOOM.read(undefined)) {
         throw new RangeError('Zoom below minimum');
       }
       this._zoom.set(zoom);

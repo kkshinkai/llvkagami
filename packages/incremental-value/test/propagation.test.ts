@@ -125,8 +125,8 @@ describe('setting values during the reaction phase (P3, P4, P5, P6, P7)', () => 
       b.set(a.read(reader) + 1);
     });
 
-    expect(a.get()).toBe(0);
-    expect(b.get()).toBe(1);
+    expect(a.read(undefined)).toBe(0);
+    expect(b.read(undefined)).toBe(1);
     sub.dispose();
   });
 
@@ -165,7 +165,7 @@ describe('setting values during the reaction phase (P3, P4, P5, P6, P7)', () => 
       }
     });
 
-    expect(a.get()).toBe(10);
+    expect(a.read(undefined)).toBe(10);
     sub.dispose();
   });
 
@@ -181,8 +181,8 @@ describe('setting values during the reaction phase (P3, P4, P5, P6, P7)', () => 
       cValue = c.read(reader);
     });
 
-    expect(a.get()).toBe(0);
-    expect(b.get()).toBe(1);
+    expect(a.read(undefined)).toBe(0);
+    expect(b.read(undefined)).toBe(1);
     expect(cValue).toBe(2);
 
     const tx = context.joinOrBeginTransaction();
@@ -253,15 +253,15 @@ describe('setting values during the reaction phase (P3, P4, P5, P6, P7)', () => 
     expect(aChanged).toHaveBeenCalledTimes(3);
     expect(bChanged).toHaveBeenCalledTimes(2);
     expect(cChanged).toHaveBeenCalledTimes(1);
-    expect(a.get()).toBe(2);
+    expect(a.read(undefined)).toBe(2);
 
     cChanged.mockImplementationOnce(() => {
-      expect(b.get()).toBe(2);
-      expect(a.get()).toBe(2);
+      expect(b.read(undefined)).toBe(2);
+      expect(a.read(undefined)).toBe(2);
     });
 
     c.set(1);
-    expect(a.get()).toBe(3);
+    expect(a.read(undefined)).toBe(3);
     expect(cChanged).toHaveBeenCalledTimes(2);
 
     subA.dispose();
@@ -308,7 +308,7 @@ describe('setting values during the reaction phase (P3, P4, P5, P6, P7)', () => 
       const scope = context.joinOrBeginTransaction();
       try {
         log.update((items) => [...items, 10]);
-        seen.push(sum.get());
+        seen.push(sum.read(undefined));
         scope.commit();
       } finally {
         scope.dispose();
@@ -319,7 +319,7 @@ describe('setting values during the reaction phase (P3, P4, P5, P6, P7)', () => 
     expect(seen).toEqual([10]);
 
     log.update((items) => [...items, 5]);
-    expect(sum.get()).toBe(15);
+    expect(sum.read(undefined)).toBe(15);
 
     driver.dispose();
     listener.dispose();
@@ -366,10 +366,10 @@ describe('setting values during the reaction phase (P3, P4, P5, P6, P7)', () => 
     z.set(1);
 
     expect(seen).toEqual([1]);
-    expect(c.get()).toBe(1);
+    expect(c.read(undefined)).toBe(1);
 
     deferred.forEach((execute) => execute());
-    expect(c.get()).toBe(1);
+    expect(c.read(undefined)).toBe(1);
 
     sub.dispose();
     r.dispose();

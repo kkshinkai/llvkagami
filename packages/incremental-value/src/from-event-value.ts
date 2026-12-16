@@ -2,14 +2,13 @@ import type { Event } from '@llvkagami/event';
 import type { IDisposable } from '@llvkagami/lifecycle';
 import { AbstractIncrementalValue } from './abstract-incremental-value.js';
 import { EMPTY_ARRAY, RESET_VALUE } from './constants.js';
-import { equals } from './helpers.js';
 import { HistoryBuffer } from './history-buffer.js';
 import type { IncrementalContext, Revision } from './incremental-context.js';
-import type {
-  ComputeDiff,
+import {
   EqualityComparer,
-  FromEventValueOptions,
-  RollbackTarget,
+  type ComputeDiff,
+  type FromEventValueOptions,
+  type RollbackTarget,
 } from './types.js';
 
 /**
@@ -18,7 +17,7 @@ import type {
  * semantics with revision and `HistoryBuffer` tracking).
  *
  * Subscription lifecycle:
- * - **Unobserved**: Holds no listener on `event`. Calling `get()` or `read(undefined)` invokes
+ * - **Unobserved**: Holds no listener on `event`. Calling `read(undefined)` invokes
  *   `compute(undefined)` on demand and advances the context revision if the value changed.
  * - **Observed (`0 -> 1` active listeners)**: Polls `compute(undefined)` to synchronize any change
  *   that occurred while unobserved, then subscribes to `event`; each firing invokes
@@ -69,7 +68,7 @@ export class FromEventValue<T, TEvent = unknown, TDiff = unknown>
     this._name = options?.name || compute.name || 'FromEventValue';
     this._event = event;
     this._computeValue = compute;
-    this._isEqual = options?.isEqual ?? equals;
+    this._isEqual = options?.isEqual ?? EqualityComparer.strict;
     this._computeDiff = options?.computeDiff;
     this._getDiff = options?.getDiff;
     if (options?.historyLength) {
@@ -81,10 +80,6 @@ export class FromEventValue<T, TEvent = unknown, TDiff = unknown>
 
   public getName(): string {
     return this._name;
-  }
-
-  public get(): T {
-    return this._evaluateWithoutCapture(false);
   }
 
   public override getDiffSince(revision: Revision): RESET_VALUE | TDiff[] {

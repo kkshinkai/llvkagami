@@ -116,12 +116,12 @@ describe('@llvkagami/event and @llvkagami/lifecycle bridges', () => {
 
     expect(value.getContext()).toBe(context);
     expect(listenerCount).toBe(0);
-    expect(value.get()).toBe(1);
+    expect(value.read(undefined)).toBe(1);
 
     // Unobserved refresh computes diff via computeDiff
     const rev0 = value.getLastChangedRevision();
     currentExternal = 4;
-    expect(value.get()).toBe(4);
+    expect(value.read(undefined)).toBe(4);
     expect(listenerCount).toBe(0);
     expect(value.getDiffSince(rev0)).toEqual([3]);
 
@@ -145,13 +145,13 @@ describe('@llvkagami/event and @llvkagami/lifecycle bridges', () => {
     const tx = context.beginTransaction();
     try {
       emitter.fire(10);
-      expect(value.get()).toBe(19);
+      expect(value.read(undefined)).toBe(19);
       tx.abort();
     } finally {
       tx.dispose();
     }
     currentExternal = 9;
-    expect(value.get()).toBe(9);
+    expect(value.read(undefined)).toBe(9);
     expect(value.getDiffSince(rev1)).toEqual(RESET_VALUE);
 
     // Unsubscribing all reactions detaches from the Emitter
@@ -165,7 +165,7 @@ describe('@llvkagami/event and @llvkagami/lifecycle bridges', () => {
     const store = new DisposableStore();
     value.keepObserved(store);
     expect(listenerCount).toBe(1);
-    expect(value.get()).toBe(25);
+    expect(value.read(undefined)).toBe(25);
     store.dispose();
     expect(listenerCount).toBe(0);
 
@@ -233,7 +233,7 @@ describe('@llvkagami/event and @llvkagami/lifecycle bridges', () => {
     const keepSub = doubled.keepObserved();
     expect(doubled.isActivelyListening()).toBe(true);
     expect(computeCount).toBe(0);
-    expect(doubled.get()).toBe(4);
+    expect(doubled.read(undefined)).toBe(4);
     expect(computeCount).toBe(1);
     keepSub.dispose();
     expect(doubled.isActivelyListening()).toBe(false);
@@ -243,7 +243,7 @@ describe('@llvkagami/event and @llvkagami/lifecycle bridges', () => {
     doubled.keepObserved(store);
     expect(doubled.isActivelyListening()).toBe(true);
     expect(computeCount).toBe(1);
-    expect(doubled.get()).toBe(6);
+    expect(doubled.read(undefined)).toBe(6);
     expect(computeCount).toBe(2);
 
     const observedValues: number[] = [];

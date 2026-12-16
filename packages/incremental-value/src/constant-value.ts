@@ -45,10 +45,6 @@ export class ConstantValue<T> implements IIncrementalValue<T> {
     return this._name;
   }
 
-  public get(): T {
-    return this._value;
-  }
-
   public read(reader: IReader | undefined): T {
     if (reader !== undefined) {
       return reader.read(this);

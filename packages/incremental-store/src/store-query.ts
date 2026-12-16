@@ -1,5 +1,6 @@
 import {
   ComputedValue,
+  EqualityComparer,
   type IEquatable,
   type IncrementalContext,
   type IReader,
@@ -22,10 +23,6 @@ export type IndexMap<S extends AnyRecord, TKey> = ReadonlyMap<TKey, ReadonlySet<
  */
 export type IndexDiff<S extends AnyRecord, TKey> = ReadonlyMap<TKey, CollectionDiff<IdOf<S>>>;
 
-function sameValueZero(a: unknown, b: unknown): boolean {
-  return a === b || (a !== a && b !== b);
-}
-
 type QueryOperator = 'eq' | 'neq' | 'gt';
 
 interface QueryClause<S extends AnyRecord> {
@@ -37,7 +34,7 @@ interface QueryClause<S extends AnyRecord> {
 /**
  * Reactive secondary index created via {@link StoreTable.index}.
  *
- * Extends {@link ComputedValue} directly so callers can invoke `get()`, `read(reader)`,
+ * Extends {@link ComputedValue} directly so callers can invoke `read(reader)`, `read(undefined)`,
  * `readDiff(reader)`, `getDiffSince(revision)`, or `keepObserved(store)` without an extra wrapper,
  * while also exposing strongly typed criterion builders ({@link eq}, {@link neq}, {@link gt}) for
  * index-backed {@link StoreQuery} execution.
@@ -218,12 +215,12 @@ export class StoreQuery<S extends AnyRecord> implements IEquatable<StoreQuery<S>
       }
       switch (clause.operator) {
         case 'eq':
-          if (!sameValueZero(actual, clause.target)) {
+          if (!EqualityComparer.strict(actual, clause.target)) {
             return false;
           }
           break;
         case 'neq':
-          if (sameValueZero(actual, clause.target)) {
+          if (EqualityComparer.strict(actual, clause.target)) {
             return false;
           }
           break;
@@ -254,7 +251,7 @@ export class StoreQuery<S extends AnyRecord> implements IEquatable<StoreQuery<S>
       if (
         a.index !== b.index ||
         a.operator !== b.operator ||
-        !sameValueZero(a.target, b.target)
+        !EqualityComparer.strict(a.target, b.target)
       ) {
         return false;
       }
@@ -301,7 +298,7 @@ export class StoreQuery<S extends AnyRecord> implements IEquatable<StoreQuery<S>
     const perClauseSets: ReadonlySet<IdOf<S>>[] = [];
     for (let i = 0; i < this._clauses.length; i++) {
       const clause = this._clauses[i];
-      const indexMap = clause.index.get();
+      const indexMap = clause.index.read(undefined);
 
       if (clause.operator === 'eq') {
         const bucket = indexMap.get(clause.target);
@@ -312,7 +309,7 @@ export class StoreQuery<S extends AnyRecord> implements IEquatable<StoreQuery<S>
       } else if (clause.operator === 'neq') {
         const matched = new Set<IdOf<S>>();
         for (const [key, bucket] of indexMap) {
-          if (!sameValueZero(key, clause.target)) {
+          if (!EqualityComparer.strict(key, clause.target)) {
             for (const id of bucket) {
               matched.add(id);
             }

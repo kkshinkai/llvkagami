@@ -86,7 +86,7 @@ describe('WritableValue history (H)', () => {
     const a = new WritableValue<number, number>(context, 1, {
       historyLength: 10,
       computeDiff: (prev, next) => {
-        c.get();
+        c.read(undefined);
         return next - prev;
       },
     });
@@ -99,7 +99,7 @@ describe('WritableValue history (H)', () => {
     const beforeSetRev = context.getRevision();
     a.set(2);
 
-    expect(c.get()).toBe(4);
+    expect(c.read(undefined)).toBe(4);
     expect(seen).toEqual([2, 4]);
     expect(a.getDiffSince(beforeSetRev)).toEqual([1]);
     sub.dispose();
@@ -254,7 +254,7 @@ describe('ComputedValue history (H)', () => {
       computeDiff: (prev, next) => next - prev,
     });
 
-    derivation.get();
+    derivation.read(undefined);
     expect(derivation.getDiffSince(startRev)).toHaveLength(0);
 
     a.set(2);
@@ -287,16 +287,16 @@ describe('ComputedValue history (H)', () => {
       { historyLength: 3, computeDiff }
     );
 
-    expect(derivation.get()).toBe(2);
+    expect(derivation.read(undefined)).toBe(2);
     const startRev = context.getRevision();
 
     a.set(2);
-    expect(derivation.get()).toBe(4);
+    expect(derivation.read(undefined)).toBe(4);
     expect(derivation.getDiffSince(startRev)).toEqual(['+2']);
     expect(computeDiff).not.toHaveBeenCalled();
 
     a.set(5);
-    expect(derivation.get()).toBe(10);
+    expect(derivation.read(undefined)).toBe(10);
     expect(derivation.getDiffSince(startRev)).toEqual(['+2', '+6']);
     expect(computeDiff).not.toHaveBeenCalled();
   });
@@ -315,21 +315,21 @@ describe('ComputedValue history (H)', () => {
       }
     );
 
-    expect(derivation.get()).toBe(1);
+    expect(derivation.read(undefined)).toBe(1);
     expect(derivation.getDiffSince(startRev)).toHaveLength(0);
 
     a.set(1.2);
-    expect(derivation.get()).toBe(1);
+    expect(derivation.read(undefined)).toBe(1);
     expect(derivation.getDiffSince(startRev)).toHaveLength(0);
     expect(floor).toHaveBeenCalledTimes(2);
 
     a.set(1.9);
-    expect(derivation.get()).toBe(1);
+    expect(derivation.read(undefined)).toBe(1);
     expect(derivation.getDiffSince(startRev)).toHaveLength(0);
     expect(floor).toHaveBeenCalledTimes(3);
 
     a.set(2.3);
-    expect(derivation.get()).toBe(2);
+    expect(derivation.read(undefined)).toBe(2);
     expect(derivation.getDiffSince(startRev)).toEqual([1]);
     expect(floor).toHaveBeenCalledTimes(4);
   });
@@ -467,23 +467,23 @@ describe('incremental derivations end-to-end', () => {
     const mapper = vi.fn((val: number) => val * 2);
     const doubledNodes = createIncrementalRecordMapper(context, nodes, mapper);
 
-    expect(doubledNodes.get()).toEqual({ a: 2, b: 4, c: 6, d: 8, e: 10 });
+    expect(doubledNodes.read(undefined)).toEqual({ a: 2, b: 4, c: 6, d: 8, e: 10 });
     expect(mapper).toHaveBeenCalledTimes(5);
 
     nodes.update((ns) => ({ ...ns, a: 10 }));
-    expect(doubledNodes.get()).toEqual({ a: 20, b: 4, c: 6, d: 8, e: 10 });
+    expect(doubledNodes.read(undefined)).toEqual({ a: 20, b: 4, c: 6, d: 8, e: 10 });
     expect(mapper).toHaveBeenCalledTimes(6);
 
     nodes.update(({ d: _d, ...others }) => others);
-    expect(doubledNodes.get()).toEqual({ a: 20, b: 4, c: 6, e: 10 });
+    expect(doubledNodes.read(undefined)).toEqual({ a: 20, b: 4, c: 6, e: 10 });
     expect(mapper).toHaveBeenCalledTimes(6);
 
     nodes.update((ns) => ({ ...ns, f: 50, g: 60 }));
-    expect(doubledNodes.get()).toEqual({ a: 20, b: 4, c: 6, e: 10, f: 100, g: 120 });
+    expect(doubledNodes.read(undefined)).toEqual({ a: 20, b: 4, c: 6, e: 10, f: 100, g: 120 });
     expect(mapper).toHaveBeenCalledTimes(8);
 
-    nodes.set({ ...nodes.get() });
-    expect(doubledNodes.get()).toEqual({ a: 20, b: 4, c: 6, e: 10, f: 100, g: 120 });
+    nodes.set({ ...nodes.read(undefined) });
+    expect(doubledNodes.read(undefined)).toEqual({ a: 20, b: 4, c: 6, e: 10, f: 100, g: 120 });
     expect(mapper).toHaveBeenCalledTimes(8);
 
     nodes.update((ns) => ({ ...ns, a: 1 }));
@@ -494,7 +494,7 @@ describe('incremental derivations end-to-end', () => {
     nodes.update((ns) => ({ ...ns, a: 4 }));
 
     expect(mapper).toHaveBeenCalledTimes(8);
-    expect(doubledNodes.get()).toEqual({ a: 8, b: 18, c: 34, d: 8, e: 10 });
+    expect(doubledNodes.read(undefined)).toEqual({ a: 8, b: 18, c: 34, d: 8, e: 10 });
     expect(mapper).toHaveBeenCalledTimes(12);
   });
 });

@@ -1,9 +1,9 @@
 import {
   ComputedValue,
   EMPTY_ARRAY,
+  EqualityComparer,
   RESET_VALUE,
   WithDiff,
-  type EqualityComparer,
   type IIncrementalValue,
   type IncrementalContext,
   type IReader,
@@ -12,7 +12,7 @@ import {
 } from '@llvkagami/incremental-value';
 import type { IDisposable } from '@llvkagami/lifecycle';
 import type { AtomMap } from './atom-map.js';
-import { areArraysShallowEqual, areValuesEqual, type AnyRecord, type IdOf } from './record.js';
+import type { AnyRecord, IdOf } from './record.js';
 import {
   createEmptyRecordsDiff,
   squashRecordDiffsMutableByType,
@@ -98,16 +98,23 @@ export function parseRecordIdOfType<S extends AnyRecord>(
  */
 export interface IComputedCache<TData, S extends AnyRecord> {
   /**
-   * Evaluates and returns the derived data for `id` **without** capturing a dependency, or
-   * `undefined` if `id` is not present in the store (or does not match this table's record type).
-   */
-  get(id: IdOf<S>): TData | undefined;
-
-  /**
    * Evaluates and returns the derived data for `id`, subscribing `reader` to `id`'s cached
-   * derivation when present (or to `id`'s insertion when currently absent).
+   * derivation when `reader` is defined (or to `id`'s insertion when currently absent), or
+   * performing an explicit untracked evaluation when `reader` is `undefined`.
    */
   read(id: IdOf<S>, reader: IReader | undefined): TData | undefined;
+}
+
+/**
+ * Configuration options for {@link Store.table}.
+ */
+export interface StoreTableOptions<S extends AnyRecord> {
+  /**
+   * Optional record equality comparer used for records of type `S` across `Store.put`,
+   * `afterChange` deduplication, `RecordsDiff` squashing, and `StoreTable.records()` array
+   * stabilization. Defaults to {@link EqualityComparer.strict}.
+   */
+  readonly isEqual?: EqualityComparer<S>;
 }
 
 /**
@@ -161,30 +168,45 @@ export interface IStoreTableHost<R extends AnyRecord> {
   ): IComputedCache<TData, S>;
 }
 
-function sameValueZero(a: unknown, b: unknown): boolean {
-  return a === b || (a !== a && b !== b);
-}
-
-/**
- * Strongly typed single-entity view over a unified {@link Store}, obtained via
- * `store.table(RecordClass)` or `store.table<PlainRecord>('type')`.
- *
- * Centralizes ID generation, filtered history streams, incremental secondary indexes
- * ({@link StoreIndex}), reactive index-backed queries ({@link ids}, {@link records},
- * {@link record}, {@link exec}), lifecycle hooks (`onBefore*` / `onAfter*`), and per-record
- * derived caches without repeating discriminator strings across call sites.
- */
 export class StoreTable<S extends AnyRecord> {
   private readonly _host: IStoreTableHost<any>;
   private readonly _type: S['type'];
+  private _recordEquals: EqualityComparer<S>;
+  private _hasCustomEquals: boolean;
   private _filteredHistory: ComputedValue<number, RecordsDiff<S>> | undefined;
 
   /**
    * @internal
    */
-  public constructor(host: IStoreTableHost<any>, type: S['type']) {
+  public constructor(
+    host: IStoreTableHost<any>,
+    type: S['type'],
+    options?: StoreTableOptions<S>
+  ) {
     this._host = host;
     this._type = type;
+    this._recordEquals = options?.isEqual ?? EqualityComparer.strict;
+    this._hasCustomEquals = options?.isEqual !== undefined;
+  }
+
+  /**
+   * @internal
+   */
+  public _configureEquals(isEqual: EqualityComparer<S>): void {
+    if (this._hasCustomEquals && this._recordEquals !== isEqual) {
+      throw new Error(
+        `StoreTable "${this._type}" is already configured with a different isEqual comparer.`
+      );
+    }
+    this._recordEquals = isEqual;
+    this._hasCustomEquals = true;
+  }
+
+  /**
+   * @internal
+   */
+  public _areRecordsEqual(a: S, b: S): boolean {
+    return this._recordEquals(a, b);
   }
 
   /**
@@ -251,7 +273,12 @@ export class StoreTable<S extends AnyRecord> {
         }
 
         const filteredDiff = createEmptyRecordsDiff<S>();
-        const netSizeChange = squashRecordDiffsMutableByType<any, S>(filteredDiff, diffs, type);
+        const netSizeChange = squashRecordDiffsMutableByType<any, S>(
+          filteredDiff,
+          diffs,
+          type,
+          (a, b) => this._recordEquals(a, b)
+        );
         if (netSizeChange !== 0) {
           return WithDiff.of(nextCounter, filteredDiff);
         }
@@ -288,7 +315,7 @@ export class StoreTable<S extends AnyRecord> {
       // Capture `typeHistory` on initial build so subsequent evaluations receive incremental diffs.
       typeHistory.read(reader);
       const result = new Map<TIndexedKey, Set<IdOf<S>>>();
-      for (const record of recordMap.values()) {
+      for (const record of recordMap.readValues(undefined)) {
         if (record.type === type) {
           const typedRecord = record as S;
           const value = typedExtractor(typedRecord);
@@ -349,7 +376,7 @@ export class StoreTable<S extends AnyRecord> {
             if (to.type === type) {
               const prevKey = typedExtractor(from);
               const nextKey = typedExtractor(to);
-              if (!sameValueZero(prevKey, nextKey)) {
+              if (!EqualityComparer.strict(prevKey, nextKey)) {
                 if (prevKey !== undefined) {
                   getSetConstructor(prevKey).remove(to.id as IdOf<S>);
                 }
@@ -431,14 +458,16 @@ export class StoreTable<S extends AnyRecord> {
             },
             {
               name: `ids_query:${baseName}`,
-              isEqual: areValuesEqual,
+              isEqual: EqualityComparer.forNullable(
+                EqualityComparer.forEquatable<StoreQuery<S>>()
+              ),
             }
           )
         : undefined;
 
     const collectAllIdsOfType = (): Set<IdOf<S>> => {
       const allIds = new Set<IdOf<S>>();
-      for (const record of recordMap.values()) {
+      for (const record of recordMap.readValues(undefined)) {
         if (record.type === type) {
           allIds.add(record.id as IdOf<S>);
         }
@@ -573,7 +602,7 @@ export class StoreTable<S extends AnyRecord> {
       },
       {
         name: baseName,
-        isEqual: areArraysShallowEqual,
+        isEqual: EqualityComparer.forArray((a, b) => this._recordEquals(a, b)),
       }
     );
   }
@@ -617,7 +646,7 @@ export class StoreTable<S extends AnyRecord> {
 
     if (query === undefined || query.isMatchAll()) {
       const all: S[] = [];
-      for (const record of recordMap.values()) {
+      for (const record of recordMap.readValues(undefined)) {
         if (record.type === type) {
           all.push(record as S);
         }
@@ -632,7 +661,7 @@ export class StoreTable<S extends AnyRecord> {
     }
     const results: S[] = [];
     for (const id of matchedIds) {
-      const record = recordMap.get(id);
+      const record = recordMap.read(id, undefined);
       if (record !== undefined && record.type === type) {
         results.push(record as S);
       }

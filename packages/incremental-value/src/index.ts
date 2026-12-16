@@ -5,10 +5,9 @@ export { EMPTY_ARRAY, RESET_VALUE, UNINITIALIZED } from './constants.js';
 export { FromEventValue } from './from-event-value.js';
 export { IncrementalContext, Revision, Transaction } from './incremental-context.js';
 export { AbstractReaction, Autorun, EventScheduler, Reaction } from './reaction.js';
-export { WithDiff } from './types.js';
+export { EqualityComparer, WithDiff } from './types.js';
 export type {
   ComputeDiff,
-  EqualityComparer,
   FromEventValueOptions,
   IEquatable,
   IIncrementalValue,

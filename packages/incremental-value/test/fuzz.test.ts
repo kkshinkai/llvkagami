@@ -348,11 +348,11 @@ class FuzzHarness {
         this.systemState.atoms[op.id].set(op.value);
         break;
       case 'deref_atom_in_derivation':
-        this.systemState.atomsInDerivations[op.id].get();
+        this.systemState.atomsInDerivations[op.id].read(undefined);
         break;
       case 'deref_derivation': {
         const { derivation, sneakyGet } = this.systemState.derivations[op.id];
-        const actual = derivation.get();
+        const actual = derivation.read(undefined);
         const expected = sneakyGet();
         if (actual !== expected) {
           throw new Error(
@@ -362,7 +362,7 @@ class FuzzHarness {
         break;
       }
       case 'deref_derivation_in_derivation':
-        this.systemState.derivationsInDerivations[op.id].get();
+        this.systemState.derivationsInDerivations[op.id].read(undefined);
         break;
       case 'update_atom_in_atom':
         this.systemState.atomsInAtoms[op.id].set(this.systemState.atoms[op.atomId]);
@@ -390,7 +390,7 @@ class FuzzHarness {
         const scope = this.context.joinOrBeginTransaction();
         try {
           this.systemState.atoms[op.atomId].set(op.value);
-          const actual = derivation.get();
+          const actual = derivation.read(undefined);
           const expected = sneakyGet();
           if (actual !== expected) {
             throw new Error(

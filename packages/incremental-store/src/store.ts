@@ -4,6 +4,7 @@ import {
   Reaction,
   UNINITIALIZED,
   WritableValue,
+  type EqualityComparer,
   type IIncrementalValue,
   type IIncrementalValueWithDiff,
   type IncrementalContext,
@@ -15,7 +16,6 @@ import {
 import { AbstractDisposable, toDisposable, type IDisposable } from '@llvkagami/lifecycle';
 import { AtomMap } from './atom-map.js';
 import {
-  areValuesEqual,
   resolveRecordType,
   type AnyRecord,
   type IdOf,
@@ -41,6 +41,7 @@ import {
   type CreateComputedCacheOptions,
   type IComputedCache,
   type IStoreTableHost,
+  type StoreTableOptions,
 } from './store-table.js';
 
 const DELETED_RECORD: unique symbol = Symbol('DELETED_RECORD');
@@ -206,7 +207,8 @@ interface HistoryInterceptor<R extends AnyRecord> {
 }
 
 function squashHistoryEntries<R extends AnyRecord>(
-  entries: readonly HistoryEntry<R>[]
+  entries: readonly HistoryEntry<R>[],
+  isEqual: EqualityComparer<R>
 ): HistoryEntry<R>[] {
   if (entries.length === 0) {
     return [];
@@ -230,14 +232,22 @@ function squashHistoryEntries<R extends AnyRecord>(
     changes:
       chunk.length === 1
         ? chunk[0].changes
-        : squashRecordDiffs(chunk.map((item) => item.changes)),
+        : squashRecordDiffs(
+            chunk.map((item) => item.changes),
+            { isEqual }
+          ),
   }));
 }
 
 class HistoryAccumulator<R extends AnyRecord> {
+  private readonly _isEqual: EqualityComparer<R>;
   private _entries: HistoryEntry<R>[] = [];
   private _versions: number[] = [];
   private readonly _interceptors = new Set<HistoryInterceptor<R>>();
+
+  public constructor(isEqual: EqualityComparer<R>) {
+    this._isEqual = isEqual;
+  }
 
   public addInterceptor(interceptor: HistoryInterceptor<R>): IDisposable {
     this._interceptors.add(interceptor);
@@ -266,7 +276,7 @@ class HistoryAccumulator<R extends AnyRecord> {
     if (this._entries.length === 0) {
       return [];
     }
-    const squashed = squashHistoryEntries(this._entries);
+    const squashed = squashHistoryEntries(this._entries, this._isEqual);
     this.clearEntriesOnly();
     return squashed;
   }
@@ -309,6 +319,7 @@ class HistoryAccumulator<R extends AnyRecord> {
  */
 export class StoreChangeRecorder<R extends AnyRecord> implements IDisposable {
   private readonly _getCurrentVersion: () => number;
+  private readonly _isEqual: EqualityComparer<R>;
   private readonly _collected: { readonly version: number; readonly changes: RecordsDiff<R> }[] =
     [];
   private readonly _subscription: IDisposable;
@@ -317,8 +328,13 @@ export class StoreChangeRecorder<R extends AnyRecord> implements IDisposable {
   /**
    * @internal
    */
-  public constructor(accumulator: HistoryAccumulator<R>, getCurrentVersion: () => number) {
+  public constructor(
+    accumulator: HistoryAccumulator<R>,
+    getCurrentVersion: () => number,
+    isEqual: EqualityComparer<R>
+  ) {
     this._getCurrentVersion = getCurrentVersion;
+    this._isEqual = isEqual;
     this._subscription = accumulator.addInterceptor({
       onAdd: (entry, version) => {
         this._discardFrom(version);
@@ -341,7 +357,10 @@ export class StoreChangeRecorder<R extends AnyRecord> implements IDisposable {
     if (this._collected.length === 0) {
       return createEmptyRecordsDiff<R>();
     }
-    return squashRecordDiffs(this._collected.map((item) => item.changes));
+    return squashRecordDiffs(
+      this._collected.map((item) => item.changes),
+      { isEqual: this._isEqual }
+    );
   }
 
   /**
@@ -462,8 +481,9 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
 
   private readonly _context: IncrementalContext;
   private readonly _name: string;
+  private readonly _recordEquals: EqualityComparer<R>;
   private readonly _tables = new Map<string, StoreTable<any>>();
-  private readonly _historyAccumulator = new HistoryAccumulator<R>();
+  private readonly _historyAccumulator: HistoryAccumulator<R>;
   private readonly _changeEmitter: Emitter<HistoryEntry<R>>;
   private readonly _historyReaction: Reaction<void>;
 
@@ -476,6 +496,8 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
     super();
     this._context = context;
     this._name = options?.name ?? 'Store';
+    this._recordEquals = (a, b) => this._areRecordsEqual(a, b);
+    this._historyAccumulator = new HistoryAccumulator<R>(this._recordEquals);
 
     const initialEntries: [IdOf<R>, R][] | undefined =
       options?.initialRecords !== undefined
@@ -484,6 +506,7 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
 
     this._records = new AtomMap<IdOf<R>, R>(context, initialEntries, {
       name: `${this._name}:records`,
+      isEqual: this._recordEquals,
     });
     this._history = new WritableValue<number, RecordsDiff<R>>(context, 0, {
       name: `${this._name}:history`,
@@ -591,61 +614,53 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
    * Returns the cached {@link StoreTable} view for an immutable record class carrying
    * `static readonly type`.
    */
-  public table<S extends R>(recordClass: RecordClass<S>): StoreTable<S>;
+  public table<S extends R>(
+    recordClass: RecordClass<S>,
+    options?: StoreTableOptions<S>
+  ): StoreTable<S>;
   /**
    * Returns the cached {@link StoreTable} view for records matching discriminator `type`.
    */
-  public table<S extends R>(type: S['type']): StoreTable<S>;
-  public table<S extends R>(target: RecordClass<S> | S['type']): StoreTable<S> {
+  public table<S extends R>(
+    type: S['type'],
+    options?: StoreTableOptions<S>
+  ): StoreTable<S>;
+  public table<S extends R>(
+    target: RecordClass<S> | S['type'],
+    options?: StoreTableOptions<S>
+  ): StoreTable<S> {
     const type = resolveRecordType(target);
     let existing = this._tables.get(type) as StoreTable<S> | undefined;
     if (existing === undefined) {
-      existing = new StoreTable<S>(this, type);
+      existing = new StoreTable<S>(this, type, options);
       this._tables.set(type, existing);
+    } else if (options?.isEqual !== undefined) {
+      existing._configureEquals(options.isEqual);
     }
     return existing;
   }
 
   /**
-   * Reads the record for `id` **without** capturing a dependency, or `undefined` if absent.
-   */
-  public get<K extends IdOf<R>>(id: K): RecordFromId<K> | undefined {
-    return this._records.get(id) as RecordFromId<K> | undefined;
-  }
-
-  /**
    * Reads the record for `id`, capturing a per-record dependency on `reader` when `reader` is
-   * defined (or a key-set dependency when `id` is currently absent).
+   * defined (or a key-set dependency when `id` is currently absent), or performing an explicit
+   * untracked read when `reader` is `undefined`.
    */
   public read<K extends IdOf<R>>(id: K, reader: IReader | undefined): RecordFromId<K> | undefined {
     return this._records.read(id, reader) as RecordFromId<K> | undefined;
   }
 
   /**
-   * Returns `true` if `id` exists in the store **without** capturing a dependency.
-   */
-  public has(id: IdOf<R>): boolean {
-    return this._records.has(id);
-  }
-
-  /**
    * Returns `true` if `id` exists in the store, capturing a dependency on `reader` when `reader`
-   * is defined.
+   * is defined, or performing an explicit untracked check when `reader` is `undefined`.
    */
   public readHas(id: IdOf<R>, reader: IReader | undefined): boolean {
     return this._records.readHas(id, reader);
   }
 
   /**
-   * Returns an array of all records currently in the store **without** capturing dependencies.
-   */
-  public allRecords(): R[] {
-    return Array.from(this._records.values());
-  }
-
-  /**
    * Returns an array of all records currently in the store, subscribing `reader` to record
-   * additions, updates, and removals when `reader` is defined.
+   * additions, updates, and removals when `reader` is defined, or performing an explicit untracked
+   * read when `reader` is `undefined`.
    */
   public readAllRecords(reader: IReader | undefined): R[] {
     return Array.from(this._records.readValues(reader));
@@ -675,14 +690,14 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
       for (let i = 0; i < records.length; i++) {
         let candidate = records[i];
         const id = candidate.id as IdOf<R>;
-        const currentStored = this._records.get(id);
+        const currentStored = this._records.read(id, undefined);
 
         if (currentStored !== undefined) {
           if (runBefore) {
             candidate = this._sideEffects.handleBeforeChange(currentStored, candidate, source);
           }
 
-          if (areValuesEqual(currentStored, candidate)) {
+          if (this._areRecordsEqual(currentStored, candidate)) {
             continue;
           }
 
@@ -691,7 +706,7 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
             additions[id] = candidate;
           } else {
             const initialFrom = updates[id]?.[0] ?? currentStored;
-            if (areValuesEqual(initialFrom, candidate)) {
+            if (this._areRecordsEqual(initialFrom, candidate)) {
               // Restored back to the pre-call value within the same `put`: keep the original
               // `initialFrom` reference and drop the transient update (`S12`).
               this._records.set(id, initialFrom);
@@ -739,7 +754,7 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
     id: K,
     updater: (record: RecordFromId<K>) => RecordFromId<K>
   ): boolean {
-    const existing = this._records.get(id) as RecordFromId<K> | undefined;
+    const existing = this._records.read(id, undefined) as RecordFromId<K> | undefined;
     if (existing === undefined) {
       return false;
     }
@@ -766,7 +781,7 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
 
       if (this._areBeforeHandlersEnabled()) {
         for (const id of toDelete) {
-          const existing = this._records.get(id);
+          const existing = this._records.read(id, undefined);
           if (existing === undefined) {
             continue;
           }
@@ -803,7 +818,7 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
    * Removes all records from the store atomically.
    */
   public clear(): void {
-    const allIds = Array.from(this._records.keys());
+    const allIds = Array.from(this._records.readKeys(undefined));
     if (allIds.length > 0) {
       this.remove(allIds);
     }
@@ -903,7 +918,11 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
    * performed until `recorder.dispose()` is called.
    */
   public beginChangeRecorder(): StoreChangeRecorder<R> {
-    return new StoreChangeRecorder<R>(this._historyAccumulator, () => this._history.get());
+    return new StoreChangeRecorder<R>(
+      this._historyAccumulator,
+      () => this._history.read(undefined),
+      this._recordEquals
+    );
   }
 
   /**
@@ -1022,26 +1041,12 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
     };
 
     return {
-      get: (id: IdOf<S>): TData | undefined => {
-        const slot = this._records._getSlotWithoutCapture(id);
-        if (slot === undefined) {
-          return undefined;
-        }
-        const current = slot.get();
-        if (
-          current === UNINITIALIZED ||
-          (filterType !== undefined && current.type !== filterType)
-        ) {
-          return undefined;
-        }
-        return getOrCreateDerived(id, slot).get();
-      },
       read: (id: IdOf<S>, reader: IReader | undefined): TData | undefined => {
         const slot = this._records._readSlot(id, reader);
         if (slot === undefined) {
           return undefined;
         }
-        const current = slot.get();
+        const current = slot.read(undefined);
         if (
           current === UNINITIALIZED ||
           (filterType !== undefined && current.type !== filterType)
@@ -1122,14 +1127,14 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
     frame.afterEvents.clear();
     this._activeTxFrame = frame.parent;
     frame.contextTx.abort();
-    this._historyAccumulator.discardFrom(this._history.get() + 1);
+    this._historyAccumulator.discardFrom(this._history.read(undefined) + 1);
   }
 
   /**
    * @internal
    */
   public _flushHistory(): void {
-    const currentVersion = this._history.get();
+    const currentVersion = this._history.read(undefined);
     const entries = this._historyAccumulator.flush(currentVersion);
     if (entries.length === 0) {
       return;
@@ -1167,7 +1172,7 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
     try {
       target.contextTx.abort();
     } finally {
-      this._historyAccumulator.discardFrom(this._history.get() + 1);
+      this._historyAccumulator.discardFrom(this._history.read(undefined) + 1);
     }
   }
 
@@ -1190,7 +1195,7 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
   }
 
   private _recordHistoryDiff(changes: RecordsDiff<R>): void {
-    const nextVersion = this._history.get() + 1;
+    const nextVersion = this._history.read(undefined) + 1;
     const source: ChangeSource = this._activeTxFrame?.source ?? 'user';
     // Advance `_history` before calling `_historyAccumulator.add` so any synchronous interceptor
     // triggering a listener subscription (`_flushHistory`) sees `nextVersion` as committed (`H8`).
@@ -1235,7 +1240,7 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
         for (let i = 0; i < batch.length; i++) {
           const { before, after } = batch[i];
           if (before !== null && after !== null) {
-            if (!areValuesEqual(before, after)) {
+            if (!this._areRecordsEqual(before, after)) {
               this._sideEffects.handleAfterChange(before, after, dispatchSource);
             }
           } else if (before !== null && after === null) {
@@ -1257,6 +1262,20 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
 
       dispatchSource = 'user';
     }
+  }
+
+  /**
+   * @internal
+   */
+  public _areRecordsEqual(a: R, b: R): boolean {
+    if (a === b) {
+      return true;
+    }
+    if (a.type !== b.type) {
+      return false;
+    }
+    const table = this._tables.get(a.type);
+    return table !== undefined ? table._areRecordsEqual(a, b) : false;
   }
 }
 
