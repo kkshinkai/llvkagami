@@ -1,4 +1,4 @@
-import { EqualityComparer, type IEquatable } from '@llvkagami/incremental-value';
+import { EqualityComparer } from '@llvkagami/incremental-value';
 import { describe, expect, it } from 'vitest';
 import {
   createEmptyRecordsDiff,
@@ -6,57 +6,42 @@ import {
   reverseRecordsDiff,
   squashRecordDiffs,
   squashRecordDiffsMutable,
-  type IRecord,
-  type RecordId,
+  Store,
   type RecordsDiff,
 } from '../src/index.js';
+import { ReviewComment } from './review-comment.js';
 
-class StickyNote implements IRecord<'sticky', RecordId<StickyNote>>, IEquatable<StickyNote> {
-  public static readonly type = 'sticky' as const;
-  public readonly type = StickyNote.type;
-  public readonly id: RecordId<StickyNote>;
-  private readonly _text: string;
-
-  public constructor(id: string, text: string) {
-    this.id = id as RecordId<StickyNote>;
-    this._text = text;
-  }
-
-  public getText(): string {
-    return this._text;
-  }
-
-  public equals(other: StickyNote): boolean {
-    return this.id === other.id && this._text === other._text;
-  }
-}
+const id1 = Store.createId(ReviewComment, '1');
+const id2 = Store.createId(ReviewComment, '2');
+const id3 = Store.createId(ReviewComment, '3');
+const id4 = Store.createId(ReviewComment, '4');
 
 function makeDiff(
-  added: Record<string, StickyNote> = {},
-  updated: Record<string, [StickyNote, StickyNote]> = {},
-  removed: Record<string, StickyNote> = {}
-): RecordsDiff<StickyNote> {
-  return { added, updated, removed } as RecordsDiff<StickyNote>;
+  added: Record<string, ReviewComment> = {},
+  updated: Record<string, [ReviewComment, ReviewComment]> = {},
+  removed: Record<string, ReviewComment> = {}
+): RecordsDiff<ReviewComment> {
+  return { added, updated, removed } as RecordsDiff<ReviewComment>;
 }
 
 describe('RecordsDiff (D)', () => {
   it('[D1] createEmptyRecordsDiff and isRecordsDiffEmpty detect emptiness', () => {
-    const empty = createEmptyRecordsDiff<StickyNote>();
+    const empty = createEmptyRecordsDiff<ReviewComment>();
     expect(empty).toEqual({ added: {}, updated: {}, removed: {} });
     expect(isRecordsDiffEmpty(empty)).toBe(true);
 
-    const n1 = new StickyNote('sticky:1', 'a');
-    const n2 = new StickyNote('sticky:1', 'b');
+    const n1 = new ReviewComment(id1, 'a');
+    const n2 = new ReviewComment(id1, 'b');
     expect(isRecordsDiffEmpty(makeDiff({ [n1.id]: n1 }))).toBe(false);
     expect(isRecordsDiffEmpty(makeDiff({}, { [n1.id]: [n1, n2] }))).toBe(false);
     expect(isRecordsDiffEmpty(makeDiff({}, {}, { [n1.id]: n1 }))).toBe(false);
   });
 
   it('[D2] reverseRecordsDiff swaps added/removed, reverses tuples, and owns its collections', () => {
-    const added = new StickyNote('sticky:1', 'added');
-    const from = new StickyNote('sticky:2', 'old');
-    const to = new StickyNote('sticky:2', 'new');
-    const removed = new StickyNote('sticky:3', 'removed');
+    const added = new ReviewComment(id1, 'added');
+    const from = new ReviewComment(id2, 'old');
+    const to = new ReviewComment(id2, 'new');
+    const removed = new ReviewComment(id3, 'removed');
 
     const input = makeDiff({ [added.id]: added }, { [from.id]: [from, to] }, { [removed.id]: removed });
     const reversed = reverseRecordsDiff(input);
@@ -65,17 +50,17 @@ describe('RecordsDiff (D)', () => {
       makeDiff({ [removed.id]: removed }, { [from.id]: [to, from] }, { [added.id]: added })
     );
 
-    squashRecordDiffsMutable(reversed, [makeDiff({ 'sticky:4': new StickyNote('sticky:4', 'x') })]);
+    squashRecordDiffsMutable(reversed, [makeDiff({ [id4]: new ReviewComment(id4, 'x') })]);
     expect(input).toEqual(
       makeDiff({ [added.id]: added }, { [from.id]: [from, to] }, { [removed.id]: removed })
     );
   });
 
   it('[D3] squashRecordDiffs collapses transitions and honors IEquatable cancellation', () => {
-    const v1 = new StickyNote('sticky:1', 'v1');
-    const v2 = new StickyNote('sticky:1', 'v2');
-    const v3 = new StickyNote('sticky:1', 'v3');
-    const v1Clone = new StickyNote('sticky:1', 'v1');
+    const v1 = new ReviewComment(id1, 'v1');
+    const v2 = new ReviewComment(id1, 'v2');
+    const v3 = new ReviewComment(id1, 'v3');
+    const v1Clone = new ReviewComment(id1, 'v1');
 
     // add -> update => add(final)
     expect(
@@ -136,10 +121,10 @@ describe('RecordsDiff (D)', () => {
   });
 
   it('[D4] preserves input diffs by default and clones tuples under mutateFirstDiff', () => {
-    const v1 = new StickyNote('sticky:1', 'v1');
-    const v2 = new StickyNote('sticky:1', 'v2');
-    const v3 = new StickyNote('sticky:1', 'v3');
-    const sharedTuple: [StickyNote, StickyNote] = [v1, v2];
+    const v1 = new ReviewComment(id1, 'v1');
+    const v2 = new ReviewComment(id1, 'v2');
+    const v3 = new ReviewComment(id1, 'v3');
+    const sharedTuple: [ReviewComment, ReviewComment] = [v1, v2];
     const first = makeDiff({}, { [v1.id]: sharedTuple });
     const second = makeDiff({}, { [v1.id]: [v2, v3] });
 

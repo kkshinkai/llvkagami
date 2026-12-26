@@ -173,11 +173,10 @@ export interface IStoreTableHost<R extends AnyRecord> {
  *
  * @example
  * ```ts
- * const arrows = store.getTable(Arrow);
- * const bySource = arrows.createIndex(arrow => arrow.getFromId());
- * const byTarget = arrows.createIndex(arrow => arrow.getToId());
- * const between = bySource.equalTo(a.id).and(byTarget.equalTo(b.id));
- * const connections = arrows.readRecords(between, undefined);
+ * // The file index covers both bookmarks and breakpoints.
+ * const markers = store.getTable(AbstractMarker);
+ * const byFile = markers.createIndex(marker => marker.getFilePath());
+ * const inMain = markers.readRecords(byFile.equalTo('Main.java'), undefined);
  * ```
  */
 export class StoreTable<S extends AnyRecord> {
@@ -237,7 +236,8 @@ export class StoreTable<S extends AnyRecord> {
   }
 
   /**
-   * Generates a branded `RecordId<S>` of the form `<type>:<uniquePart>`.
+   * Generates an `IdOf<S>` of the form `<type>:<uniquePart>`. Custom suffixes must be
+   * unique across all subclasses in this table.
    */
   public createId(customUniquePart?: string): IdOf<S> {
     return formatRecordId<S>(this._type, customUniquePart);
@@ -319,7 +319,16 @@ export class StoreTable<S extends AnyRecord> {
    *
    * `extractor` may invoke public methods on immutable `class` records (reading private fields) or
    * access deeply nested properties on plain objects. Records where `extractor(record)` returns
-   * `undefined` are excluded from the index.
+   * `undefined` are excluded from the index. The result type of a record query remains
+   * the table's record type, even when only one subclass supplies keys.
+   *
+   * @example
+   * ```ts
+   * const byEnabled = markers.createIndex(marker =>
+   *   marker instanceof Breakpoint ? marker.isEnabled() : undefined
+   * );
+   * const disabled = markers.readIds(byEnabled.equalTo(false), reader);
+   * ```
    */
   public createIndex<TKey>(
     extractor: (record: S) => TKey | undefined,
@@ -459,9 +468,9 @@ export class StoreTable<S extends AnyRecord> {
    *
    * @example
    * ```ts
-   * const yellow = notes.createQuery(byColor.equalTo('yellow'));
-   * const selected = notes.createQuery(reader => byColor.equalTo(selectedColor.read(reader)));
-   * const first = selected.readFirstRecord(undefined);
+   * const main = markers.createQuery(byFile.equalTo('Main.java'));
+   * const visible = markers.createQuery(reader => byFile.equalTo(activeFilePath.read(reader)));
+   * const first = visible.readFirstRecord(undefined);
    * ```
    */
   public createQuery(
@@ -510,7 +519,7 @@ export class StoreTable<S extends AnyRecord> {
    *
    * @example
    * ```ts
-   * const outgoing = arrows.readRecords(bySource.equalTo(note.id), reader);
+   * const inFile = markers.readRecords(byFile.equalTo(filePath), reader);
    * ```
    */
   public readRecords(condition: StoreCondition<S>, reader: IReader | undefined): readonly S[] {

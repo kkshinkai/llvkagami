@@ -20,72 +20,76 @@ Both immutable `class` instances and immutable plain objects implementing `IReco
 
 Use `table.readRecords(condition, reader)` for an immediate selection. Pass `undefined` as the reader for an untracked snapshot. Use `table.createQuery(condition)` to share incremental results across reads. A query also accepts a function of the reader for changing filters.
 
-## Example
+## Example · Editor bookmarks and breakpoints
+
+Bookmarks and breakpoints inherit `type = 'marker'` from `AbstractMarker`, so one index finds both in the active file. Their shared `MarkerId` type lets the editor remove a mixed selection in one call.
 
 ```ts
-import {
-  Autorun,
-  EqualityComparer,
-  IncrementalContext,
-  type IEquatable,
-} from '@llvkagami/incremental-value';
-import {
-  Store,
-  type IRecord,
-  type RecordId,
-} from '@llvkagami/incremental-store';
+import { IncrementalContext } from '@llvkagami/incremental-value';
+import { Store, type IRecord, type RecordId } from '@llvkagami/incremental-store';
 
-class StickyNote implements IRecord<'sticky', RecordId<StickyNote>>, IEquatable<StickyNote> {
-  public static readonly type = 'sticky' as const;
-  public readonly type = StickyNote.type;
-  public readonly id: RecordId<StickyNote>;
-  private readonly _text: string;
-  private readonly _color: 'yellow' | 'blue';
+type MarkerId = RecordId<AbstractMarker>;
 
-  public constructor(id: RecordId<StickyNote>, text: string, color: 'yellow' | 'blue') {
+abstract class AbstractMarker implements IRecord<'marker', MarkerId> {
+  public static readonly type = 'marker' as const;
+  public readonly type = AbstractMarker.type;
+  public readonly id: MarkerId;
+  private readonly _filePath: string;
+  private readonly _lineNumber: number;
+
+  public constructor(id: MarkerId, filePath: string, lineNumber: number) {
     this.id = id;
-    this._text = text;
-    this._color = color;
+    this._filePath = filePath;
+    this._lineNumber = lineNumber;
   }
 
-  public getText(): string {
-    return this._text;
+  public getFilePath(): string {
+    return this._filePath;
   }
 
-  public getColor(): 'yellow' | 'blue' {
-    return this._color;
-  }
-
-  public equals(other: StickyNote): boolean {
-    return this.id === other.id && this._text === other._text && this._color === other._color;
+  public getLineNumber(): number {
+    return this._lineNumber;
   }
 }
 
-const context = new IncrementalContext();
-const store = new Store<StickyNote>(context);
-const stickies = store.getTable(StickyNote, {
-  isEqual: EqualityComparer.forEquatable(),
-});
-const byColor = stickies.createIndex((note) => note.getColor());
-const yellow = byColor.equalTo('yellow');
-const yellowNotes = stickies.createQuery(yellow);
+class Bookmark extends AbstractMarker {}
 
-const sub = new Autorun(context, (reader) => {
-  console.log(yellowNotes.readRecords(reader).map((note) => note.getText()));
-});
+class Breakpoint extends AbstractMarker {
+  private readonly _enabled: boolean;
 
-const tx = store.beginTransaction();
-try {
-  store.put([new StickyNote(stickies.createId('1'), 'Write docs', 'yellow')]);
-  tx.commit();
-} finally {
-  tx.dispose();
+  public constructor(id: MarkerId, filePath: string, lineNumber: number, enabled: boolean) {
+    super(id, filePath, lineNumber);
+    this._enabled = enabled;
+  }
+
+  public isEnabled(): boolean {
+    return this._enabled;
+  }
 }
 
-const snapshot = stickies.readRecords(yellow, undefined);
-console.log(snapshot.length);
+const store = new Store<AbstractMarker>(new IncrementalContext());
+const markers = store.getTable(AbstractMarker);
+const byFile = markers.createIndex((marker) => marker.getFilePath());
 
-sub.dispose();
+// A disabled breakpoint has the key false. Returning undefined skips bookmarks.
+const byEnabled = markers.createIndex((marker) =>
+  marker instanceof Breakpoint ? marker.isEnabled() : undefined
+);
+
+const bookmark = new Bookmark(markers.createId(), 'Main.java', 8);
+const breakpoint = new Breakpoint(markers.createId(), 'Main.java', 15, true);
+const disabled = new Breakpoint(markers.createId(), 'Main.java', 23, false);
+store.put([bookmark, breakpoint, disabled]);
+
+const inMain = byFile.equalTo('Main.java');
+console.log(markers.readRecords(inMain, undefined).length); // 3
+
+const enabled = markers.createQuery(inMain.and(byEnabled.equalTo(true)));
+console.log(enabled.readFirstRecord(undefined)?.getLineNumber()); // 15
+
+const selection = new Set<MarkerId>([bookmark.id, breakpoint.id]);
+store.remove([...selection]);
+console.log(enabled.readCount(undefined)); // 0
 store.dispose();
 ```
 

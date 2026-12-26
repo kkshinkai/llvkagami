@@ -26,11 +26,13 @@ interface ConditionClause<S extends AnyRecord> {
  *
  * @example
  * ```ts
- * const notes = store.getTable(StickyNote);
- * const byColor = notes.createIndex(note => note.getColor());
- * const byX = notes.createIndex(note => note.getX());
- * const condition = byColor.equalTo('yellow').and(byX.greaterThan(200));
- * const snapshot = notes.readRecords(condition, undefined);
+ * const markers = store.getTable(AbstractMarker);
+ * const byFile = markers.createIndex(marker => marker.getFilePath());
+ * const byEnabled = markers.createIndex(marker =>
+ *   marker instanceof Breakpoint ? marker.isEnabled() : undefined
+ * );
+ * const condition = byFile.equalTo('Main.java').and(byEnabled.equalTo(true));
+ * const snapshot = markers.readRecords(condition, undefined);
  * ```
  */
 export class StoreCondition<S extends AnyRecord> implements IEquatable<StoreCondition<S>> {

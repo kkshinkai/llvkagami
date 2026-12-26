@@ -51,6 +51,11 @@ const JOINED_STORE_TRANSACTION_SCOPE: ITransactionScope = Object.freeze({
   dispose(): void {},
 });
 
+// A subclass can inherit the discriminator of a wider table. An open Store<AnyRecord>
+// has no declared members for a specific discriminator, so keep the caller's record type.
+type TableRecord<R extends AnyRecord, S extends R, TType extends S['type'] = S['type']> =
+  Extract<R, { type: TType }> extends never ? S : Extract<R, { type: TType }>;
+
 /**
  * Committed or pending history change-set paired with its {@link ChangeSource}.
  */
@@ -389,31 +394,34 @@ export class StoreChangeRecorder<R extends AnyRecord> implements IDisposable {
  * In-memory incremental object and record store bound to an {@link IncrementalContext}.
  *
  * Supports both immutable `class` entities and immutable plain-object records implementing
- * {@link IRecord} directly without serialization schemas or wrapper envelopes. Obtain strongly
- * typed single-entity views via {@link getTable} (`store.getTable(RecordClass)` or
- * `store.getTable<PlainRecord>('type')`) for secondary indexes, conjunctive queries, typed lifecycle
- * hooks, and per-record derived caches.
+ * {@link IRecord} directly without serialization schemas or wrapper envelopes. Use {@link getTable}
+ * for secondary indexes, conjunctive queries, typed lifecycle hooks, and per-record derived caches.
  *
  * @example
  * ```ts
- * const context = new IncrementalContext();
- * const store = new Store<StickyNote | Arrow>(context);
- * const stickies = store.getTable(StickyNote);
+ * const store = new Store<AbstractMarker>(new IncrementalContext());
+ * const markers = store.getTable(AbstractMarker);
  *
- * const noteId = stickies.createId('welcome');
- * store.put([new StickyNote(noteId, 'Hello', 100, 120)]);
+ * const bookmark = new Bookmark(markers.createId(), 'Main.java', 8);
+ * const breakpoint = new Breakpoint(markers.createId(), 'Main.java', 15, true);
+ * const disabled = new Breakpoint(markers.createId(), 'Main.java', 23, false);
+ * store.put([bookmark, breakpoint, disabled]);
+ *
+ * const selection = new Set<MarkerId>([bookmark.id, breakpoint.id]);
+ * store.remove([...selection]);
+ * store.dispose();
  * ```
  */
 export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
   /**
-   * Generates a branded `RecordId<S>` of the form `<type>:<uniquePart>` from a record class.
+   * Generates an `IdOf<S>` of the form `<type>:<uniquePart>` from a record class.
    */
   public static createId<S extends AnyRecord>(
     recordClass: RecordClass<S>,
     customUniquePart?: string
   ): IdOf<S>;
   /**
-   * Generates a branded `RecordId<S>` of the form `<type>:<uniquePart>` from a `type` literal.
+   * Generates an `IdOf<S>` of the form `<type>:<uniquePart>` from a `type` literal.
    */
   public static createId<S extends AnyRecord>(
     type: S['type'],
@@ -611,20 +619,22 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
   }
 
   /**
-   * Returns the cached {@link StoreTable} view for an immutable record class carrying
-   * `static readonly type`.
+   * Returns the cached {@link StoreTable} for the class's `static readonly type`.
+   * When bookmarks and breakpoints inherit `'marker'`, use `getTable(AbstractMarker)`.
+   * Passing a subclass with the same `type` still selects the entire table.
    */
   public getTable<S extends R>(
     recordClass: RecordClass<S>,
-    options?: StoreTableOptions<S>
-  ): StoreTable<S>;
+    options?: StoreTableOptions<TableRecord<R, S>>
+  ): StoreTable<TableRecord<R, S>>;
   /**
-   * Returns the cached {@link StoreTable} view for records matching discriminator `type`.
+   * Returns the cached {@link StoreTable} for records matching `type`. For example,
+   * `store.getTable('marker')` selects all marker records declared in the store.
    */
-  public getTable<S extends R>(
-    type: S['type'],
-    options?: StoreTableOptions<S>
-  ): StoreTable<S>;
+  public getTable<S extends R, TType extends S['type'] = S['type']>(
+    type: TType,
+    options?: StoreTableOptions<TableRecord<R, S, TType>>
+  ): StoreTable<TableRecord<R, S, TType>>;
   public getTable<S extends R>(
     target: RecordClass<S> | S['type'],
     options?: StoreTableOptions<S>

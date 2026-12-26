@@ -33,10 +33,10 @@ export type IndexDiff<S extends AnyRecord, TKey> = ReadonlyMap<TKey, CollectionD
  *
  * @example
  * ```ts
- * const arrows = store.getTable(Arrow);
- * const bySource = arrows.createIndex(arrow => arrow.getFromId());
- * const ids = bySource.read(reader).get(note.id);
- * const outgoing = arrows.createQuery(bySource.equalTo(note.id));
+ * const markers = store.getTable(AbstractMarker);
+ * const byFile = markers.createIndex(marker => marker.getFilePath());
+ * const ids = byFile.read(reader).get('Main.java');
+ * const inMain = markers.createQuery(byFile.equalTo('Main.java'));
  * ```
  */
 export class StoreIndex<S extends AnyRecord, TKey> extends ComputedValue<

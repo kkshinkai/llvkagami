@@ -1,15 +1,13 @@
 /**
  * Branded string primary key uniquely identifying a record of type `R` inside a {@link Store}.
  *
- * The brand property is `readonly` so `RecordId<SpecificRecord>` is covariant and assignable to
- * `RecordId<UnionRecord>` or `RecordId<AnyRecord>`, while rejecting accidental assignment between
- * unrelated record types such as `RecordId<StickyNote>` and `RecordId<Arrow>`.
+ * Bookmarks and breakpoints can inherit `id: MarkerId` from `AbstractMarker` and appear in
+ * the same selection. Use {@link IdOf} to combine IDs from different tables.
  *
  * @example
  * ```ts
- * type StickyNoteId = RecordId<StickyNote>;
- * type ArrowId = RecordId<Arrow>;
- * type BoardRecordId = RecordId<StickyNote | Arrow>;
+ * type MarkerId = RecordId<AbstractMarker>;
+ * const selection = new Set<MarkerId>([bookmark.id, breakpoint.id]);
  * ```
  */
 export type RecordId<R extends IRecord<string, any> = IRecord<string, any>> = string & {
@@ -26,28 +24,32 @@ export type RecordId<R extends IRecord<string, any> = IRecord<string, any>> = st
  *
  * By default, `Store.put`, `RecordsDiff` squashing, and `afterChange` deduplicate records by strict
  * reference identity (`EqualityComparer.strict`). Register a per-table `EqualityComparer<S>` via
- * `store.getTable(RecordClass, { isEqual: EqualityComparer.forEquatable() })` to enable value-based
+ * `store.getTable(recordClass, { isEqual: EqualityComparer.forEquatable() })` to enable value-based
  * deduplication across distinct instances of that record type.
  *
  * @example
  * ```ts
- * export class StickyNote implements IRecord<'sticky', RecordId<StickyNote>>, IEquatable<StickyNote> {
- *   public static readonly type = 'sticky' as const;
- *   public readonly type = StickyNote.type;
- *   public readonly id: RecordId<StickyNote>;
- *   private readonly _text: string;
+ * type MarkerId = RecordId<AbstractMarker>;
  *
- *   public constructor(id: RecordId<StickyNote>, text: string) {
+ * abstract class AbstractMarker implements IRecord<'marker', MarkerId> {
+ *   public static readonly type = 'marker' as const;
+ *   public readonly type = AbstractMarker.type;
+ *   public readonly id: MarkerId;
+ *   private readonly _filePath: string;
+ *   private readonly _lineNumber: number;
+ *
+ *   public constructor(id: MarkerId, filePath: string, lineNumber: number) {
  *     this.id = id;
- *     this._text = text;
+ *     this._filePath = filePath;
+ *     this._lineNumber = lineNumber;
  *   }
  *
- *   public getText(): string {
- *     return this._text;
+ *   public getFilePath(): string {
+ *     return this._filePath;
  *   }
  *
- *   public equals(other: StickyNote): boolean {
- *     return this.id === other.id && this._text === other._text;
+ *   public getLineNumber(): number {
+ *     return this._lineNumber;
  *   }
  * }
  * ```
@@ -66,7 +68,14 @@ export interface IRecord<
 export type AnyRecord = IRecord<string, RecordId<any>>;
 
 /**
- * Extracts the branded `RecordId` type from a record type `R`.
+ * Extracts the declared ID type of a record. For a union of records from different tables,
+ * use `IdOf<A | B>` to get the union of their IDs. `RecordId<A | B>` brands a single ID
+ * with the whole union.
+ *
+ * @example
+ * ```ts
+ * type WorkspaceRecordId = IdOf<AbstractMarker | SourceFile>; // MarkerId | SourceFileId
+ * ```
  */
 export type IdOf<R extends AnyRecord> = R['id'];
 
@@ -79,8 +88,8 @@ export type RecordFromId<K extends RecordId<any>> = K extends RecordId<infer R> 
  * Constructor signature for an immutable record class carrying a `static readonly type`
  * discriminator matching `R['type']`.
  *
- * Passing a `RecordClass<S>` to `store.getTable(StickyNote)` or `Store.createId(StickyNote)` binds the
- * table view or primary-key helper without repeating string literals at call sites.
+ * Use `store.getTable(AbstractMarker)` and `Store.createId(AbstractMarker)` for all classes
+ * that inherit the same `type`. The store uses this string to identify the table.
  */
 export type RecordClass<R extends AnyRecord> = (abstract new (...args: any[]) => R) & {
   readonly type: R['type'];

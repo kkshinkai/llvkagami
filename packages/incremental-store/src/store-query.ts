@@ -25,12 +25,12 @@ import type { StoreQueryOptions, StoreTable } from './store-table.js';
  *
  * @example
  * ```ts
- * const arrows = store.getTable(Arrow);
- * const bySource = arrows.createIndex(arrow => arrow.getFromId());
- * const outgoing = arrows.createQuery(reader => bySource.equalTo(selectedId.read(reader)));
- * const count = outgoing.readCount(undefined);
+ * const markers = store.getTable(AbstractMarker);
+ * const byFile = markers.createIndex(marker => marker.getFilePath());
+ * const visible = markers.createQuery(reader => byFile.equalTo(activeFilePath.read(reader)));
+ * const count = visible.readCount(undefined);
  * const render = new Autorun(context, reader => {
- *   sidebar.show(outgoing.readRecords(reader));
+ *   markerList.setInput(visible.readRecords(reader));
  * });
  * render.dispose();
  * ```
