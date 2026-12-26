@@ -148,6 +148,8 @@ export class Statechart extends AbstractDisposable {
   private readonly _callbackContext: IStatechartContext;
 
   private _step: Transaction | null;
+  private _pendingSteps = 0;
+  private _deliveringCommit = false;
   private _stepSources: readonly AbstractStateNode[] | undefined;
   private _disposed: boolean;
 
@@ -201,6 +203,10 @@ export class Statechart extends AbstractDisposable {
     };
 
     this._indexAndValidateTree();
+    // A failed validation must leave the builder usable for repairs.
+    for (const node of this._allNodesByDocOrder) {
+      node._sealDefinition();
+    }
     this._configuration = new ComputedValue<ReadonlySet<AbstractStateNode>>(
       this._context,
       reader => this._collectConfiguration(reader),
@@ -356,9 +362,7 @@ export class Statechart extends AbstractDisposable {
       return;
     }
     this._externalQueue.push({ kind: 'event', event });
-    if (this._step === null) {
-      this._drainExternalQueue();
-    }
+    this._drainExternalQueue();
   }
 
   /** Permanently releases even provisional resources. A later abort cannot restart this chart. */
@@ -376,18 +380,37 @@ export class Statechart extends AbstractDisposable {
   }
 
   private _runStep(operation: () => void): void {
-    if (this._step !== null) {
+    if (this._step !== null || this._deliveringCommit) {
       throw new Error('A statechart lifecycle operation cannot interrupt a macrostep.');
     }
     // Reuse the last stable projection until a transition changes membership. During a
     // savepoint, route from the tentative ids without publishing intermediate leaves.
-    if (!this._context.isInTransaction()) {
+    const nested = this._context.isInTransaction();
+    if (!nested) {
       this._stepSources = this._activeLeaves.read(undefined);
     }
     const tx = this._context.beginTransaction();
     this._step = tx;
     try {
+      // A root commit delivers notifications while _step is still set. Nested
+      // commits report later, possibly alongside other steps on this interpreter.
+      if (nested) {
+        tx.onDidResolve(outcome => {
+          if (outcome === 'committed') {
+            this._deliveringCommit = true;
+          }
+        });
+      }
       operation();
+      if (nested) {
+        this._pendingSteps++;
+        tx.onDidResolve(() => {
+          if (--this._pendingSteps === 0) {
+            this._deliveringCommit = false;
+            this._drainExternalQueue();
+          }
+        });
+      }
       tx.commit();
     } catch (error) {
       this._externalQueue.length = 0;
@@ -406,6 +429,14 @@ export class Statechart extends AbstractDisposable {
   }
 
   private _drainExternalQueue(): void {
+    // An earlier listener on the outer transaction can run before our first
+    // notification. Inside a still-open transaction ordinary sends stay synchronous.
+    if (
+      this._step !== null || this._deliveringCommit ||
+      (this._pendingSteps > 0 && !this._context.isInTransaction())
+    ) {
+      return;
+    }
     while (this._externalQueue.length > 0 && !this._disposed && this.readIsIn(this._root, undefined)) {
       const item = this._externalQueue.shift()!;
       this._runStep(() => {
@@ -465,7 +496,21 @@ export class Statechart extends AbstractDisposable {
     if (this.readActivationId(state, undefined) !== activationId) {
       return;
     }
-    if (record.guard !== undefined && !record.guard(this._activation(state).context)) {
+    // A timer is a one-shot input. If the enclosing transaction rolls back,
+    // re-evaluate it against the restored activation on the next scheduler turn.
+    // A failing handler must not create an automatic retry loop.
+    const activation = this._activation(state);
+    let consumed = false;
+    this._step!.onDidResolve(outcome => {
+      if (
+        outcome === 'aborted' && consumed && !this._disposed &&
+        this.readActivationId(state, undefined) === activationId
+      ) {
+        this._scheduleTimer(state, activationId, record, 0, activation.store);
+      }
+    });
+    if (record.guard !== undefined && !record.guard(activation.context)) {
+      consumed = true;
       return;
     }
     const executable: ExecutableTransition = {
@@ -481,6 +526,7 @@ export class Statechart extends AbstractDisposable {
       this._requeueReleasedDeferredEvents();
     }
     this._stabilizeAutomaticMicrosteps();
+    consumed = true;
   }
 
   private _stabilizeAutomaticMicrosteps(): void {
@@ -1140,7 +1186,11 @@ export class Statechart extends AbstractDisposable {
     delayMs: number,
     store: DisposableStore,
   ): void {
-    store.add(this._timerScheduler.schedule(delayMs, () => {
+    let handle: IDisposable | undefined;
+    handle = this._timerScheduler.schedule(delayMs, () => {
+      if (handle !== undefined) {
+        store.delete(handle);
+      }
       const activation = this._activations.get(activationId);
       if (this._disposed || activation === undefined) {
         return;
@@ -1150,10 +1200,9 @@ export class Statechart extends AbstractDisposable {
         return;
       }
       this._externalQueue.push({ kind: 'delayed', state, activationId, record });
-      if (this._step === null) {
-        this._drainExternalQueue();
-      }
-    }));
+      this._drainExternalQueue();
+    });
+    store.add(handle);
   }
 
   private _recordFinalStateEntry(finalState: FinalState<unknown>): void {
@@ -1503,7 +1552,23 @@ export class Statechart extends AbstractDisposable {
   }
 
   private _collectConfiguration(reader: IReader | undefined): ReadonlySet<AbstractStateNode> {
-    return new Set(this._allNodesByDocOrder.filter(state => this.readIsIn(state, reader)));
+    // Freezing a Set still allows mutation via its native methods. Keep the backing
+    // set private, including the third argument passed to forEach callbacks.
+    const states = new Set(this._allNodesByDocOrder.filter(state => this.readIsIn(state, reader)));
+    const snapshot: ReadonlySet<AbstractStateNode> = {
+      size: states.size,
+      has: state => states.has(state),
+      entries: () => states.entries(),
+      keys: () => states.keys(),
+      values: () => states.values(),
+      [Symbol.iterator]: () => states.values(),
+      forEach: (callback, thisArg) => {
+        for (const state of states) {
+          callback.call(thisArg, state, state, snapshot);
+        }
+      },
+    };
+    return Object.freeze(snapshot);
   }
 
   private _collectPaths(reader: IReader | undefined): readonly (readonly AbstractStateNode[])[] {

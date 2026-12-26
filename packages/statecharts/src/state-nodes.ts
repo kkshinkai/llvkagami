@@ -124,8 +124,10 @@ export class HistoryState {
 /**
  * Base class for all structural nodes in an object-oriented Harel / SCXML statechart hierarchy.
  *
- * Subclasses may encapsulate private state fields, incremental `WritableValue`s, helper methods,
- * and override {@link _onEnter} / {@link _onExit} directly. Simple stateless nodes can instead
+ * Finish wiring the tree before constructing its first Statechart. Successful validation
+ * seals the structure and transitions for all interpreters, including after disposal.
+ * Subclasses can keep shared services and override {@link _onEnter} / {@link _onExit}.
+ * Keep per-interpreter data in the activation. Simple states can
  * instantiate {@link AtomicState}, {@link CompoundState}, or {@link ParallelState} directly with
  * {@link StateNodeOptions}.
  */
@@ -271,6 +273,7 @@ export abstract class AbstractStateNode<TData = unknown> {
         `Delayed transition on state '${this._id}' must have a non-negative finite delayMs, got ${delayMs}.`,
       );
     }
+    this._assertDefinitionMutable();
     this._assertAllowsOutgoingTransitions();
     this._delayedTransitions.push({
       source: this,
@@ -293,6 +296,7 @@ export abstract class AbstractStateNode<TData = unknown> {
     eventType: EventConstructor<E>,
     guard?: (ctx: IStateContext<TData>, event: NoInfer<E>) => boolean,
   ): this {
+    this._assertDefinitionMutable();
     this._assertAllowsOutgoingTransitions();
     this._deferredEvents.push({ eventType, guard });
     return this;
@@ -325,12 +329,30 @@ export abstract class AbstractStateNode<TData = unknown> {
 
   /** @internal */
   protected _pushTransition(record: TransitionRecord): void {
+    this._assertDefinitionMutable();
     this._assertAllowsOutgoingTransitions();
     this._transitions.push(record);
   }
 
   /** @internal */
+  public _sealDefinition(): void {
+    Object.freeze(this._transitions);
+    Object.freeze(this._delayedTransitions);
+    Object.freeze(this._deferredEvents);
+  }
+
+  /** @internal */
+  protected _assertDefinitionMutable(): void {
+    if (Object.isFrozen(this._transitions)) {
+      throw new StatechartValidationError(
+        `State '${this._id}' is sealed. Finish configuring the tree before constructing a Statechart.`,
+      );
+    }
+  }
+
+  /** @internal */
   public _attachParent(parent: AbstractParentStateNode): void {
+    this._assertDefinitionMutable();
     if (this._parent !== null) {
       throw new StatechartValidationError(
         `State '${this._id}' is already attached to parent '${this._parent.getId()}'.`,
@@ -438,7 +460,14 @@ export abstract class AbstractParentStateNode<TData = unknown> extends AbstractS
     return this;
   }
 
+  /** @internal */
+  public override _sealDefinition(): void {
+    super._sealDefinition();
+    Object.freeze(this._children);
+  }
+
   protected _appendChild(child: AbstractStateNode): void {
+    this._assertDefinitionMutable();
     if (child === (this as AbstractStateNode)) {
       throw new StatechartValidationError(`State '${this.getId()}' cannot be added as its own child.`);
     }
@@ -490,6 +519,7 @@ export class CompoundState<TData = void> extends AbstractParentStateNode<TData> 
     child: AbstractStateNode,
     initialAction?: (ctx: IStatechartContext) => void,
   ): this {
+    this._assertDefinitionMutable();
     this._initialChild = child;
     this._initialAction = initialAction;
     return this;
@@ -506,6 +536,7 @@ export class CompoundState<TData = void> extends AbstractParentStateNode<TData> 
    * Attaches a {@link HistoryState} pseudo-state to this compound state and returns it.
    */
   public addHistoryState(history: HistoryState): HistoryState {
+    this._assertDefinitionMutable();
     history._attachOwner(this);
     this._historyStates.push(history);
     return history;
@@ -530,6 +561,12 @@ export class CompoundState<TData = void> extends AbstractParentStateNode<TData> 
    */
   public getHistoryStates(): readonly HistoryState[] {
     return this._historyStates;
+  }
+
+  /** @internal */
+  public override _sealDefinition(): void {
+    super._sealDefinition();
+    Object.freeze(this._historyStates);
   }
 
   /** @internal */
