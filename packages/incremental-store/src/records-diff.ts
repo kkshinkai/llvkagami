@@ -1,4 +1,5 @@
-import { areValuesEqual, type AnyRecord, type IdOf } from './record.js';
+import { EqualityComparer } from '@llvkagami/incremental-value';
+import type { AnyRecord, IdOf } from './record.js';
 
 /**
  * Change-set of added, updated (`[from, to]`), and removed records keyed by record `id`.
@@ -12,12 +13,18 @@ export interface RecordsDiff<R extends AnyRecord = AnyRecord> {
 /**
  * Options for {@link squashRecordDiffs}.
  */
-export interface SquashRecordDiffsOptions {
+export interface SquashRecordDiffsOptions<R extends AnyRecord = AnyRecord> {
   /**
    * When `true`, mutates and returns `diffs[0]` in place (copying its `[from, to]` tuples first so
    * shared tuple arrays are not modified) instead of allocating a fresh diff container.
    */
   readonly mutateFirstDiff?: boolean;
+
+  /**
+   * Optional record equality comparer used when cancelling `update -> update` or `remove -> add`
+   * transitions back to an equal record. Defaults to {@link EqualityComparer.strict}.
+   */
+  readonly isEqual?: EqualityComparer<R>;
 }
 
 /**
@@ -79,12 +86,14 @@ export function reverseRecordsDiff<R extends AnyRecord>(diff: RecordsDiff<R>): R
  *   `latestTo` equals `initialFrom`).
  * - `update -> remove`: single `removed` entry carrying `initialFrom`.
  * - `remove -> add`: single `updated` entry `[removedRecord, addedRecord]`, unless the two are
- *   equal (`===`, `Object.is`, or `IEquatable.equals`), in which case both cancel out.
+ *   equal according to `options?.isEqual` (defaulting to {@link EqualityComparer.strict}), in which
+ *   case both cancel out.
  */
 export function squashRecordDiffs<R extends AnyRecord>(
   diffs: readonly RecordsDiff<R>[],
-  options?: SquashRecordDiffsOptions
+  options?: SquashRecordDiffsOptions<R>
 ): RecordsDiff<R> {
+  const isEqual = options?.isEqual ?? EqualityComparer.strict;
   if (options?.mutateFirstDiff) {
     const first = diffs[0];
     if (first === undefined) {
@@ -95,12 +104,12 @@ export function squashRecordDiffs<R extends AnyRecord>(
       const [from, to] = first.updated[id];
       first.updated[id] = [from, to];
     }
-    squashRecordDiffsMutable(first, diffs, 1);
+    squashRecordDiffsMutable(first, diffs, 1, isEqual);
     return first;
   }
 
   const result = createEmptyRecordsDiff<R>();
-  squashRecordDiffsMutable(result, diffs, 0);
+  squashRecordDiffsMutable(result, diffs, 0, isEqual);
   return result;
 }
 
@@ -112,9 +121,10 @@ export function squashRecordDiffs<R extends AnyRecord>(
 export function squashRecordDiffsMutable<R extends AnyRecord>(
   target: RecordsDiff<R>,
   diffs: readonly RecordsDiff<R>[],
-  fromIndex = 0
+  fromIndex = 0,
+  isEqual: EqualityComparer<R> = EqualityComparer.strict
 ): void {
-  squashRecordDiffsMutableImpl(target, diffs, fromIndex);
+  squashRecordDiffsMutableImpl(target, diffs, fromIndex, isEqual);
 }
 
 /**
@@ -126,12 +136,14 @@ export function squashRecordDiffsMutable<R extends AnyRecord>(
 export function squashRecordDiffsMutableByType<R extends AnyRecord, S extends R>(
   target: RecordsDiff<S>,
   diffs: readonly RecordsDiff<R>[],
-  type: S['type']
+  type: S['type'],
+  isEqual: EqualityComparer<S> = EqualityComparer.strict
 ): number {
   return squashRecordDiffsMutableImpl(
     target as unknown as RecordsDiff<R>,
     diffs,
     0,
+    isEqual as unknown as EqualityComparer<R>,
     type
   );
 }
@@ -140,6 +152,7 @@ function squashRecordDiffsMutableImpl<R extends AnyRecord>(
   target: RecordsDiff<R>,
   diffs: readonly RecordsDiff<R>[],
   fromIndex: number,
+  isEqual: EqualityComparer<R>,
   filterType?: R['type']
 ): number {
   let sizeChange = 0;
@@ -161,7 +174,7 @@ function squashRecordDiffsMutableImpl<R extends AnyRecord>(
         if (trackSize) {
           sizeChange--;
         }
-        if (!areValuesEqual(original, value)) {
+        if (!isEqual(original, value)) {
           target.updated[id] = [original, value];
           if (trackSize) {
             sizeChange++;
@@ -201,7 +214,7 @@ function squashRecordDiffsMutableImpl<R extends AnyRecord>(
 
       const existing = target.updated[id];
       if (existing !== undefined) {
-        if (areValuesEqual(existing[0], to)) {
+        if (isEqual(existing[0], to)) {
           delete target.updated[id];
           if (trackSize) {
             sizeChange--;
@@ -218,7 +231,7 @@ function squashRecordDiffsMutableImpl<R extends AnyRecord>(
         continue;
       }
 
-      if (!areValuesEqual(tuple[0], to)) {
+      if (!isEqual(tuple[0], to)) {
         target.updated[id] = [tuple[0], to];
         if (trackSize) {
           sizeChange++;

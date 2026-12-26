@@ -33,7 +33,7 @@ describe('Autorun (E1, E4, E5)', () => {
 
     a.set(2342);
     expect(val).toBe(939);
-    expect(a.get()).toBe(2342);
+    expect(a.read(undefined)).toBe(2342);
   });
 
   it('[E1] detaches from its parents when disposed', () => {
@@ -211,7 +211,7 @@ describe('Reaction start/stop controller (E2, E3, E9)', () => {
     trigger.set(1);
 
     expect(seen).toEqual([2, 10]);
-    expect(c.get()).toBe(10);
+    expect(c.read(undefined)).toBe(10);
 
     outer.dispose();
     r.dispose();

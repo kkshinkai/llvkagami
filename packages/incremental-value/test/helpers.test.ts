@@ -1,13 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { GLOBAL_START_EPOCH } from '../src/constants.js';
-import { attach, detach, equals, haveParentsChanged } from '../src/helpers.js';
+import { attach, detach, haveParentsChanged } from '../src/helpers.js';
 import {
   AbstractIncrementalValue,
   ComputedValue,
   ConstantValue,
+  EqualityComparer,
   IncrementalContext,
   Reaction,
   WritableValue,
+  type IEquatable,
 } from '../src/index.js';
 import type { GraphChildNode } from '../src/types.js';
 
@@ -89,32 +91,56 @@ describe('helpers and type guards', () => {
     });
   });
 
-  describe('equals [EQ1, EQ2]', () => {
-    it('[EQ1] returns true for identical references and Object.is cases', () => {
+  describe('EqualityComparer [EQ1, EQ2]', () => {
+    class Point implements IEquatable<Point> {
+      public readonly x: number;
+      public readonly y: number;
+
+      public constructor(x: number, y: number) {
+        this.x = x;
+        this.y = y;
+      }
+
+      public equals(other: Point): boolean {
+        return this.x === other.x && this.y === other.y;
+      }
+    }
+
+    it('[EQ1] EqualityComparer.strict uses === and NaN self-equality without probing .equals()', () => {
       const obj = { a: 1 };
-      expect(equals(obj, obj)).toBe(true);
-      expect(equals(1, 1)).toBe(true);
-      expect(equals(NaN, NaN)).toBe(true);
+      expect(EqualityComparer.strict(obj, obj)).toBe(true);
+      expect(EqualityComparer.strict(1, 1)).toBe(true);
+      expect(EqualityComparer.strict(NaN, NaN)).toBe(true);
+      expect(EqualityComparer.strict(+0, -0)).toBe(true);
+      expect(EqualityComparer.strict(1, 2)).toBe(false);
+      expect(EqualityComparer.strict({ id: 1 }, { id: 1 })).toBe(false);
+
+      const p1 = new Point(1, 2);
+      const p2 = new Point(1, 2);
+      expect(EqualityComparer.strict(p1, p2)).toBe(false);
     });
 
-    it('[EQ1] returns false for different values', () => {
-      expect(equals(1, 2)).toBe(false);
-      expect(equals({ id: 1 }, { id: 1 })).toBe(false);
-    });
+    it('[EQ2] EqualityComparer.forEquatable, forNullable, and forArray compose cleanly', () => {
+      const pointEq = EqualityComparer.forEquatable<Point>();
+      expect(pointEq(new Point(1, 2), new Point(1, 2))).toBe(true);
+      expect(pointEq(new Point(1, 2), new Point(1, 3))).toBe(false);
 
-    it('[EQ1] consults the first value custom equals method', () => {
-      const obj1 = {
-        id: 1,
-        equals: (other: any) => Boolean(other && other.id === 1),
-      };
-      const obj2 = { id: 1, name: 'test' };
-      expect(equals(obj1, obj2)).toBe(true);
-    });
+      const nullablePointEq = EqualityComparer.forNullable(pointEq);
+      expect(nullablePointEq(null, null)).toBe(true);
+      expect(nullablePointEq(undefined, undefined)).toBe(true);
+      expect(nullablePointEq(null, undefined)).toBe(false);
+      expect(nullablePointEq(new Point(1, 2), null)).toBe(false);
+      expect(nullablePointEq(null, new Point(1, 2))).toBe(false);
+      expect(nullablePointEq(new Point(1, 2), new Point(1, 2))).toBe(true);
 
-    it('[EQ2] does not consult the second value equals method', () => {
-      const obj1 = { id: 1 };
-      const obj2 = { id: 1, equals: () => true };
-      expect(equals(obj1, obj2)).toBe(false);
+      const arrayPointEq = EqualityComparer.forArray(pointEq);
+      expect(arrayPointEq([new Point(1, 2)], [new Point(1, 2)])).toBe(true);
+      expect(arrayPointEq([new Point(1, 2)], [new Point(1, 3)])).toBe(false);
+      expect(arrayPointEq([new Point(1, 2)], [])).toBe(false);
+
+      const strictArrayEq = EqualityComparer.forArray<number>();
+      expect(strictArrayEq([1, NaN], [1, NaN])).toBe(true);
+      expect(strictArrayEq([1, 2], [1, 3])).toBe(false);
     });
   });
 
@@ -162,7 +188,7 @@ describe('helpers and type guards', () => {
         public getName(): string {
           return 'StaticContextValue';
         }
-        public get(): number {
+        public _evaluateWithoutCapture(): number {
           return this._val;
         }
       }
@@ -172,7 +198,7 @@ describe('helpers and type guards', () => {
       expect(AbstractIncrementalValue.is(c)).toBe(true);
       expect(AbstractIncrementalValue.is(custom)).toBe(true);
       expect(AbstractIncrementalValue.is(k)).toBe(false);
-      expect(custom.map((n) => n + 1).get()).toBe(100);
+      expect(custom.map((n) => n + 1).read(undefined)).toBe(100);
       expect(custom.getLastChangedRevision().getContext()).toBe(context);
       for (const item of nonValues) {
         expect(AbstractIncrementalValue.is(item)).toBe(false);

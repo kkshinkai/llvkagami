@@ -4,13 +4,13 @@ import {
 } from './abstract-incremental-value.js';
 import { CaptureSession } from './capture.js';
 import { EMPTY_ARRAY, GLOBAL_START_EPOCH, RESET_VALUE, UNINITIALIZED } from './constants.js';
-import { equals, haveParentsChanged } from './helpers.js';
+import { haveParentsChanged } from './helpers.js';
 import { HistoryBuffer } from './history-buffer.js';
 import type { IncrementalContext, Revision } from './incremental-context.js';
 import {
+  EqualityComparer,
   WithDiff,
   type ComputeDiff,
-  type EqualityComparer,
   type GraphChildNode,
   type GraphParentNode,
   type IReader,
@@ -22,14 +22,14 @@ import {
  * {@link IncrementalContext}.
  *
  * Caching and invalidation guarantees:
- * - **Lazy**: `compute` never runs at construction; it first runs on the first `get()`,
- *   `read(reader)`, `readDiff(reader)`, or `getDiffSince(revision)`.
+ * - **Lazy**: `compute` never runs at construction; it first runs on the first `read(reader)`,
+ *   `read(undefined)`, `readDiff(reader)`, or `getDiffSince(revision)`.
  * - **Cached**: Even without active downstream subscribers, repeated reads reuse the cached value
  *   without re-running `compute` unless a captured parent changed. When actively observed outside a
  *   transaction, unchanged subtrees short-circuit in O(1) via traversal epochs without scanning
  *   parents.
- * - **Value deduplication**: When recomputation yields an equal value (`options?.isEqual`, else
- *   `===`, `Object.is`, or `previous.equals(next)`), the previous object reference and change
+ * - **Value deduplication**: When recomputation yields an equal value (`options?.isEqual`,
+ *   defaulting to {@link EqualityComparer.strict}), the previous object reference and change
  *   revision are retained so downstream computations do not recompute.
  * - **Error caching**: Thrown errors are cached and rethrown until a parent changes; entering the
  *   error state clears the history buffer and resets `previousValue` to {@link UNINITIALIZED} upon
@@ -97,7 +97,7 @@ export class ComputedValue<T, TDiff = unknown> extends AbstractIncrementalValue<
     super(context);
     this._name = options?.name || compute.name || 'ComputedValue';
     this._compute = compute;
-    this._isEqual = options?.isEqual ?? equals;
+    this._isEqual = options?.isEqual ?? EqualityComparer.strict;
     if (options?.historyLength) {
       this._historyBuffer = new HistoryBuffer<TDiff>(options.historyLength);
     }
@@ -114,10 +114,6 @@ export class ComputedValue<T, TDiff = unknown> extends AbstractIncrementalValue<
    */
   public isActivelyListening(): boolean {
     return !this._children.isEmpty();
-  }
-
-  public get(): T {
-    return this._evaluateWithoutCapture(false);
   }
 
   public override getDiffSince(revision: Revision): RESET_VALUE | TDiff[] {
@@ -214,7 +210,7 @@ export class ComputedValue<T, TDiff = unknown> extends AbstractIncrementalValue<
   protected override _onFirstChildAdded(): void {
     // If this computed was previously evaluated at an older epoch while unobserved, mark its
     // traversal epoch dirty so a passive `keepObserved` attachment forces a parent check on the
-    // next `get()` before trusting the O(1) traversal-epoch fast path.
+    // next `read(undefined)` before trusting the O(1) traversal-epoch fast path.
     if (this._lastCheckedEpoch < this._context._epoch) {
       this._lastTraversedEpoch = this._context._epoch;
     }

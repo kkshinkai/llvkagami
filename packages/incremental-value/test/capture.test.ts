@@ -100,7 +100,7 @@ describe('dependency capture (CAP)', () => {
     const a = new WritableValue(context, 1, { name: 'a' });
     const c = new ComputedValue(context, (reader) => a.read(reader), { name: 'c' });
 
-    c.get();
+    c.read(undefined);
     expect(a._children.isEmpty()).toBe(true);
     expect(c._children.isEmpty()).toBe(true);
 
@@ -359,14 +359,14 @@ describe('dependency capture (CAP)', () => {
     effectReaction.dispose();
   });
 
-  it('[CAP5][CAP6] untracked get() / read(undefined) skips capture without disturbing active reader', () => {
+  it('[CAP5][CAP6] untracked read(undefined) skips capture without disturbing active reader', () => {
     const context = new IncrementalContext();
     const atomA = new WritableValue(context, 1, { name: 'a' });
     const atomB = new WritableValue(context, 1, { name: 'b' });
     const atomC = new WritableValue(context, 1, { name: 'c' });
 
     const child = new ComputedValue(context, (reader) => {
-      return atomA.read(reader) + atomB.read(reader) + atomC.get();
+      return atomA.read(reader) + atomB.read(reader) + atomC.read(undefined);
     });
 
     let lastValue: number | undefined;
@@ -374,7 +374,7 @@ describe('dependency capture (CAP)', () => {
 
     const sub = new Autorun(context, (reader) => {
       numReactions++;
-      lastValue = child.read(reader) + atomC.read(undefined) - atomC.get();
+      lastValue = child.read(reader) + atomC.read(undefined) - atomC.read(undefined);
     });
 
     expect(lastValue).toBe(3);
@@ -405,7 +405,7 @@ describe('dependency capture (CAP)', () => {
       return a.read(reader);
     });
 
-    expect(c.get()).toBe(1);
+    expect(c.read(undefined)).toBe(1);
     expect(() => a.read(leakedReader)).toThrow(
       'The reader object cannot be used outside its compute or reaction function'
     );

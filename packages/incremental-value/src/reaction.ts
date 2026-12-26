@@ -34,7 +34,7 @@ class ReactionCaptureSession extends CaptureSession implements IReactionReader {
       if (isGraphParentNode<T, any>(value)) {
         this._ensureSameContext(value);
       }
-      return value.get();
+      return value.read(undefined);
     }
     return super.read(value);
   }

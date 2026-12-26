@@ -1,4 +1,9 @@
-import { Autorun, IncrementalContext, type IEquatable } from '@llvkagami/incremental-value';
+import {
+  Autorun,
+  EqualityComparer,
+  IncrementalContext,
+  type IEquatable,
+} from '@llvkagami/incremental-value';
 import { DisposableStore } from '@llvkagami/lifecycle';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AtomMap } from '../src/index.js';
@@ -10,6 +15,16 @@ class PriceTag implements IEquatable<PriceTag> {
   }
   public equals(other: PriceTag): boolean {
     return this.cents === other.cents;
+  }
+}
+
+class NestedOffer implements IEquatable<NestedOffer> {
+  public readonly price: PriceTag;
+  public constructor(price: PriceTag) {
+    this.price = price;
+  }
+  public equals(other: NestedOffer): boolean {
+    return this.price.equals(other.price);
   }
 }
 
@@ -75,19 +90,19 @@ describe('AtomMap (AM)', () => {
     expect(seenA).toEqual([1, 2]);
   });
 
-  it('[AM1] untracked get, has, getSize, entries, keys, values never capture dependencies', () => {
+  it('[AM1] explicit undefined reader never captures dependencies across read methods', () => {
     const map = new AtomMap<string, number>(context, [['a', 1]]);
     let runs = 0;
 
     disposables.add(
       new Autorun(context, () => {
         runs++;
-        void map.get('a');
-        void map.has('a');
-        void map.getSize();
-        void Array.from(map.entries());
-        void Array.from(map.keys());
-        void Array.from(map.values());
+        void map.read('a', undefined);
+        void map.readHas('a', undefined);
+        void map.readSize(undefined);
+        void Array.from(map.readEntries(undefined));
+        void Array.from(map.readKeys(undefined));
+        void Array.from(map.readValues(undefined));
       })
     );
 
@@ -98,9 +113,16 @@ describe('AtomMap (AM)', () => {
     expect(runs).toBe(1);
   });
 
-  it('[AM3] set, update, and IEquatable deduplication work', () => {
-    const map = new AtomMap<string, PriceTag>(context);
-    expect(map.set('item', new PriceTag(100))).toBe(map);
+  it('[AM3] defaults to strict equality, honors explicit EqualityComparer, and isolates UNINITIALIZED on delete', () => {
+    const defaultMap = new AtomMap<string, NestedOffer>(context);
+    defaultMap.set('offer', new NestedOffer(new PriceTag(100)));
+    // Deleting an entry with nested `.equals` under default strict equality never invokes `.equals(UNINITIALIZED)`
+    expect(defaultMap.delete('offer')).toBe(true);
+
+    const map = new AtomMap<string, NestedOffer>(context, undefined, {
+      isEqual: EqualityComparer.forEquatable(),
+    });
+    expect(map.set('item', new NestedOffer(new PriceTag(100)))).toBe(map);
 
     let runs = 0;
     disposables.add(
@@ -111,15 +133,16 @@ describe('AtomMap (AM)', () => {
     );
     expect(runs).toBe(1);
 
-    // Value-equal PriceTag does not invalidate readers
-    map.set('item', new PriceTag(100));
+    // Value-equal NestedOffer does not invalidate readers when EqualityComparer.forEquatable is configured
+    map.set('item', new NestedOffer(new PriceTag(100)));
     expect(runs).toBe(1);
 
-    map.update('item', (p) => new PriceTag(p.cents + 50));
+    map.update('item', (o) => new NestedOffer(new PriceTag(o.price.cents + 50)));
     expect(runs).toBe(2);
-    expect(map.get('item')?.cents).toBe(150);
+    expect(map.read('item', undefined)?.price.cents).toBe(150);
 
-    expect(() => map.update('missing', (p) => p)).toThrow('AtomMap: key "missing" not found.');
+    expect(map.delete('item')).toBe(true);
+    expect(() => map.update('missing', (o) => o)).toThrow('AtomMap: key "missing" not found.');
   });
 
   it('[AM4] [AM5] delete, deleteMany, and clear batch updates atomically', () => {
@@ -151,12 +174,12 @@ describe('AtomMap (AM)', () => {
     expect(sizes).toEqual([4, 2]);
 
     map.clear();
-    expect(map.getSize()).toBe(0);
+    expect(map.readSize(undefined)).toBe(0);
     expect(sizes).toEqual([4, 2, 0]);
     expect(cReads).toEqual([3, undefined]);
   });
 
-  it('[AM6] [AM8] iterators, forEach thisArg, mid-iteration deletions, and Symbol.toStringTag', () => {
+  it('[AM6] [AM8] readEntries, readForEach thisArg, mid-iteration deletions, and Symbol.toStringTag', () => {
     const map = new AtomMap<string, number>(context, [
       ['a', 1],
       ['b', 2],
@@ -166,11 +189,15 @@ describe('AtomMap (AM)', () => {
 
     const thisArg = { tag: 'ctx' };
     const collected: [string, number][] = [];
-    map.forEach(function (this: typeof thisArg, value, key, owner) {
-      expect(this).toBe(thisArg);
-      expect(owner).toBe(map);
-      collected.push([key, value]);
-    }, thisArg);
+    map.readForEach(
+      undefined,
+      function (this: typeof thisArg, value, key, owner) {
+        expect(this).toBe(thisArg);
+        expect(owner).toBe(map);
+        collected.push([key, value]);
+      },
+      thisArg
+    );
     expect(collected).toEqual([
       ['a', 1],
       ['b', 2],
@@ -194,7 +221,7 @@ describe('AtomMap (AM)', () => {
 
     // Mid-iteration deletion skips unvisited deleted keys
     const visited: string[] = [];
-    for (const [key] of map) {
+    for (const [key] of map.readEntries(undefined)) {
       visited.push(key);
       if (visited.length === 1) {
         for (const candidate of ['a', 'b', 'c']) {
@@ -228,17 +255,17 @@ describe('AtomMap (AM)', () => {
         inner.dispose();
       }
 
-      expect(map.get('b')).toBe(2);
-      expect(map.has('d')).toBe(false);
-      expect(map.get('a')).toBe(10);
-      expect(map.get('c')).toBe(3);
+      expect(map.read('b', undefined)).toBe(2);
+      expect(map.readHas('d', undefined)).toBe(false);
+      expect(map.read('a', undefined)).toBe(10);
+      expect(map.read('c', undefined)).toBe(3);
 
       outer.abort();
     } finally {
       outer.dispose();
     }
 
-    expect(Array.from(map.entries())).toEqual([
+    expect(Array.from(map.readEntries(undefined))).toEqual([
       ['a', 1],
       ['b', 2],
     ]);
@@ -248,12 +275,12 @@ describe('AtomMap (AM)', () => {
     const map = new AtomMap<string, number>(context, [['a', 1]]);
     const compute = vi.fn((k: string) => k.length * 10);
 
-    expect(map.getOrInsert('a', 99)).toBe(1);
-    expect(map.getOrInsertComputed('a', compute)).toBe(1);
+    expect(map.getOrInsert('a', 99, undefined)).toBe(1);
+    expect(map.getOrInsertComputed('a', compute, undefined)).toBe(1);
     expect(compute).not.toHaveBeenCalled();
 
-    expect(map.getOrInsertComputed('hello', compute)).toBe(50);
+    expect(map.getOrInsertComputed('hello', compute, undefined)).toBe(50);
     expect(compute).toHaveBeenCalledTimes(1);
-    expect(map.get('hello')).toBe(50);
+    expect(map.read('hello', undefined)).toBe(50);
   });
 });

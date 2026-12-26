@@ -25,7 +25,7 @@ describe('ComputedValue (C)', () => {
     a.set(2);
     expect(double).toHaveBeenCalledTimes(0);
 
-    expect(derivation.get()).toBe(4);
+    expect(derivation.read(undefined)).toBe(4);
     expect(double).toHaveBeenCalledTimes(1);
   });
 
@@ -36,12 +36,12 @@ describe('ComputedValue (C)', () => {
     const derivation = new ComputedValue(context, double);
     const startRev = context.getRevision();
 
-    expect(derivation.get()).toBe(2);
+    expect(derivation.read(undefined)).toBe(2);
     expect(double).toHaveBeenCalledTimes(1);
     expect(derivation.getLastChangedRevision().equals(startRev)).toBe(true);
 
-    expect(derivation.get()).toBe(2);
-    expect(derivation.get()).toBe(2);
+    expect(derivation.read(undefined)).toBe(2);
+    expect(derivation.read(undefined)).toBe(2);
     expect(double).toHaveBeenCalledTimes(1);
     expect(derivation.getLastChangedRevision().equals(startRev)).toBe(true);
 
@@ -51,7 +51,7 @@ describe('ComputedValue (C)', () => {
 
     expect(double).toHaveBeenCalledTimes(1);
     expect(derivation.getLastChangedRevision().equals(startRev)).toBe(true);
-    expect(derivation.get()).toBe(4);
+    expect(derivation.read(undefined)).toBe(4);
 
     expect(double).toHaveBeenCalledTimes(2);
     expect(derivation.getLastChangedRevision().equals(nextRev)).toBe(true);
@@ -60,7 +60,7 @@ describe('ComputedValue (C)', () => {
     unrelated.set(2);
     unrelated.set(3);
 
-    expect(derivation.get()).toBe(4);
+    expect(derivation.read(undefined)).toBe(4);
     expect(double).toHaveBeenCalledTimes(2);
     expect(derivation.getLastChangedRevision().equals(nextRev)).toBe(true);
   });
@@ -72,11 +72,11 @@ describe('ComputedValue (C)', () => {
     const double = vi.fn((reader: IReader) => a.read(reader) * 2);
     const derivation = new ComputedValue(context, double);
 
-    derivation.get();
+    derivation.read(undefined);
     expect(getLastCheckedEpoch(derivation)).toEqual(startEpoch);
 
     context._advanceEpoch();
-    derivation.get();
+    derivation.read(undefined);
 
     expect(getLastCheckedEpoch(derivation)).toBeGreaterThan(startEpoch);
     expect(double).toHaveBeenCalledTimes(1);
@@ -90,15 +90,15 @@ describe('ComputedValue (C)', () => {
 
     expect(derive).toHaveBeenCalledTimes(0);
 
-    expect(derivation.get()).toBe(1);
-    expect(derivation.get()).toBe(1);
+    expect(derivation.read(undefined)).toBe(1);
+    expect(derivation.read(undefined)).toBe(1);
     expect(derive).toHaveBeenCalledTimes(1);
 
     context._advanceEpoch();
     context._advanceEpoch();
 
-    expect(derivation.get()).toBe(1);
-    expect(derivation.get()).toBe(1);
+    expect(derivation.read(undefined)).toBe(1);
+    expect(derivation.read(undefined)).toBe(1);
     expect(derive).toHaveBeenCalledTimes(1);
     expect(derivation._parents.length).toBe(0);
     expect(derivation.getLastChangedRevision().equals(startRev)).toBe(true);
@@ -114,13 +114,13 @@ describe('ComputedValue (C)', () => {
     });
 
     expect(derivation.getName()).toBe('computeDouble');
-    expect(derivation.get()).toBe(2);
+    expect(derivation.read(undefined)).toBe(2);
     expect(ComputedValue.isUninitialized(calls[0].prev)).toBe(true);
     expect(calls[0].argCount).toBe(2);
 
     a.set(2);
 
-    expect(derivation.get()).toBe(4);
+    expect(derivation.read(undefined)).toBe(4);
     expect(ComputedValue.isUninitialized(calls[1].prev)).toBe(false);
     expect(calls[1].prev).toBe(2);
     expect(calls[1].argCount).toBe(2);
@@ -138,18 +138,18 @@ describe('ComputedValue (C)', () => {
       }
     );
 
-    const firstObj = floored.get();
+    const firstObj = floored.read(undefined);
     expect(firstObj).toEqual({ v: 1 });
     const changedRev = floored.getLastChangedRevision();
 
     a.set(1.9);
 
-    expect(floored.get()).toBe(firstObj);
+    expect(floored.read(undefined)).toBe(firstObj);
     expect(floored.getLastChangedRevision().equals(changedRev)).toBe(true);
 
     a.set(2.3);
 
-    expect(floored.get()).toEqual({ v: 2 });
+    expect(floored.read(undefined)).toEqual({ v: 2 });
     expect(floored.getLastChangedRevision().compareTo(changedRev)).toBe(1);
   });
 
@@ -160,16 +160,16 @@ describe('ComputedValue (C)', () => {
     const a = new WritableValue(context, 1, { name: 'a' });
     const b = new ComputedValue(context, (reader) => a.read(reader) * 2, { name: 'b', isEqual });
 
-    expect(b.get()).toBe(2);
+    expect(b.read(undefined)).toBe(2);
     expect(isEqual).not.toHaveBeenCalled();
-    expect(b.get()).toBe(2);
+    expect(b.read(undefined)).toBe(2);
     expect(isEqual).not.toHaveBeenCalled();
 
     a.set(2);
 
-    expect(b.get()).toBe(4);
+    expect(b.read(undefined)).toBe(4);
     expect(isEqual).toHaveBeenCalledTimes(1);
-    expect(b.get()).toBe(4);
+    expect(b.read(undefined)).toBe(4);
     expect(isEqual).toHaveBeenCalledTimes(1);
   });
 
@@ -182,15 +182,15 @@ describe('ComputedValue (C)', () => {
     const tens = vi.fn((reader: IReader) => floored.read(reader) * 10);
     const derivation = new ComputedValue(context, tens, { name: 'tens' });
 
-    expect(derivation.get()).toBe(10);
+    expect(derivation.read(undefined)).toBe(10);
     expect(tens).toHaveBeenCalledTimes(1);
 
     a.set(1.5);
-    expect(derivation.get()).toBe(10);
+    expect(derivation.read(undefined)).toBe(10);
     expect(tens).toHaveBeenCalledTimes(1);
 
     a.set(2.5);
-    expect(derivation.get()).toBe(20);
+    expect(derivation.read(undefined)).toBe(20);
     expect(tens).toHaveBeenCalledTimes(2);
   });
 
@@ -201,7 +201,7 @@ describe('ComputedValue (C)', () => {
 
     expect(c.isActivelyListening()).toBe(false);
 
-    c.get();
+    c.read(undefined);
     expect(c.isActivelyListening()).toBe(false);
 
     const sub = new Autorun(context, (reader) => {
@@ -223,19 +223,19 @@ describe('ComputedValue (C)', () => {
     const mapped = flattened.map((value) => value + 5);
 
     expect(mapped.getContext()).toBe(context);
-    expect(mapped.get()).toBe(15);
+    expect(mapped.read(undefined)).toBe(15);
 
     left.set(12);
-    expect(mapped.get()).toBe(17);
+    expect(mapped.read(undefined)).toBe(17);
 
     active.set(right);
-    expect(mapped.get()).toBe(25);
+    expect(mapped.read(undefined)).toBe(25);
     expect(right.getName()).toBe('twenty');
     expect(right.getContext()).toBeUndefined();
 
     const mappedConst = right.map((v) => v * 2);
     expect(ConstantValue.is(mappedConst)).toBe(true);
-    expect(mappedConst.get()).toBe(40);
+    expect(mappedConst.read(undefined)).toBe(40);
 
     const wrappedConst = new ConstantValue<IIncrementalValue<number>>(left);
     expect(wrappedConst.flatten()).toBe(left);

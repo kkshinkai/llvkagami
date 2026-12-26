@@ -22,22 +22,22 @@ describe('ComputedValue error handling (CE)', () => {
       return a.read(reader);
     });
 
-    expect(b.get()).toBe(1);
+    expect(b.read(undefined)).toBe(1);
     expect(numComputations).toBe(1);
 
     a.set(2);
 
-    expect(() => b.get()).toThrow('test');
+    expect(() => b.read(undefined)).toThrow('test');
     expect(numComputations).toBe(2);
-    expect(() => b.get()).toThrow('test');
+    expect(() => b.read(undefined)).toThrow('test');
     expect(numComputations).toBe(2);
-    expect(() => b.get()).toThrow('test');
+    expect(() => b.read(undefined)).toThrow('test');
     expect(numComputations).toBe(2);
 
     a.set(3);
 
-    expect(b.get()).toBe(3);
-    expect(b.get()).toBe(3);
+    expect(b.read(undefined)).toBe(3);
+    expect(b.read(undefined)).toBe(3);
   });
 
   it('[CE1] caches a throw from the very first computation too', () => {
@@ -52,17 +52,17 @@ describe('ComputedValue error handling (CE)', () => {
       return a.read(reader);
     });
 
-    expect(() => b.get()).toThrow('test');
-    expect(() => b.get()).toThrow('test');
-    expect(() => b.get()).toThrow('test');
+    expect(() => b.read(undefined)).toThrow('test');
+    expect(() => b.read(undefined)).toThrow('test');
+    expect(() => b.read(undefined)).toThrow('test');
     expect(numComputations).toBe(1);
 
     new WritableValue(context, 0).set(1);
-    expect(() => b.get()).toThrow('test');
+    expect(() => b.read(undefined)).toThrow('test');
     expect(numComputations).toBe(1);
 
     a.set(2);
-    expect(b.get()).toBe(2);
+    expect(b.read(undefined)).toBe(2);
     expect(numComputations).toBe(2);
   });
 
@@ -123,13 +123,13 @@ describe('ComputedValue error handling (CE)', () => {
       return a.read(reader);
     });
 
-    expect(b.get()).toBe(1);
+    expect(b.read(undefined)).toBe(1);
 
     a.set(2);
-    expect(() => b.get()).toThrow('test');
+    expect(() => b.read(undefined)).toThrow('test');
 
     a.set(3);
-    expect(b.get()).toBe(3);
+    expect(b.read(undefined)).toBe(3);
 
     expect(previousValues.map(ComputedValue.isUninitialized)).toEqual([true, false, true]);
     expect(previousValues[1]).toBe(1);
@@ -153,30 +153,30 @@ describe('ComputedValue error handling (CE)', () => {
       }
     );
 
-    expect(b.get()).toBe(1);
+    expect(b.read(undefined)).toBe(1);
     const startRev = context.getRevision();
 
     a.set(2);
-    expect(b.get()).toBe(2);
+    expect(b.read(undefined)).toBe(2);
     expect(b.getDiffSince(startRev)).toEqual([1]);
 
     a.set(4);
-    expect(b.get()).toBe(4);
+    expect(b.read(undefined)).toBe(4);
     expect(b.getDiffSince(startRev)).toEqual([1, 2]);
 
     a.set(5);
-    expect(() => b.get()).toThrow('test');
+    expect(() => b.read(undefined)).toThrow('test');
     expect(b.getDiffSince(startRev)).toEqual(RESET_VALUE);
     const errorRev = context.getRevision();
 
     a.set(6);
-    expect(b.get()).toBe(6);
+    expect(b.read(undefined)).toBe(6);
     const recoveryRev = context.getRevision();
     expect(b.getDiffSince(errorRev)).toEqual(RESET_VALUE);
     expect(b.getDiffSince(recoveryRev)).toEqual([]);
 
     a.set(7);
-    expect(b.get()).toBe(7);
+    expect(b.read(undefined)).toBe(7);
     expect(b.getDiffSince(errorRev)).toEqual(RESET_VALUE);
     expect(b.getDiffSince(recoveryRev)).toEqual([1]);
   });
@@ -213,7 +213,7 @@ describe('reactions that throw (CE6)', () => {
     });
 
     expect(() => a.set(2)).toThrow('test');
-    expect(a.get()).toBe(2);
+    expect(a.read(undefined)).toBe(2);
     sub.dispose();
   });
 
@@ -239,8 +239,8 @@ describe('reactions that throw (CE6)', () => {
       }
     }).toThrow('test');
 
-    expect(a.get()).toBe(3);
-    expect(b.get()).toBe(1);
+    expect(a.read(undefined)).toBe(3);
+    expect(b.read(undefined)).toBe(1);
     sub.dispose();
   });
 });

@@ -1,10 +1,11 @@
 import { toDisposable, type IDisposable } from '@llvkagami/lifecycle';
 import type { AnyRecord } from './record.js';
+import type { RecordsDiff } from './records-diff.js';
 
 /**
  * Origin of a store mutation batch:
  * - `'user'`: local application or user-initiated mutations (including cascading changes made by
- *   `after*` and `operationComplete` side-effect handlers).
+ *   table `onDid*` handlers and `Store.onWillCommit`).
  * - `'remote'`: external synchronization mutations applied inside a transaction started with
  *   `{ source: 'remote' }`.
  */
@@ -16,7 +17,7 @@ export type ChangeSource = 'user' | 'remote';
  * Returning a modified record stores that replacement instead. Multiple handlers run in
  * registration order, each receiving the previous handler's returned record.
  */
-export type StoreBeforeCreateHandler<S extends AnyRecord> = (
+export type StoreWillCreateHandler<S extends AnyRecord> = (
   record: S,
   source: ChangeSource
 ) => S;
@@ -25,7 +26,7 @@ export type StoreBeforeCreateHandler<S extends AnyRecord> = (
  * Side-effect callback invoked during transaction commit flush after a record of type `S` has been
  * created (and not deleted within the same transaction).
  */
-export type StoreAfterCreateHandler<S extends AnyRecord> = (
+export type StoreDidCreateHandler<S extends AnyRecord> = (
   record: S,
   source: ChangeSource
 ) => void;
@@ -36,7 +37,7 @@ export type StoreAfterCreateHandler<S extends AnyRecord> = (
  * Returning a modified record stores that replacement; returning `prev` (or a value equal to
  * `prev`) cancels the update cleanly as a no-op.
  */
-export type StoreBeforeChangeHandler<S extends AnyRecord> = (
+export type StoreWillUpdateHandler<S extends AnyRecord> = (
   prev: S,
   next: S,
   source: ChangeSource
@@ -46,7 +47,7 @@ export type StoreBeforeChangeHandler<S extends AnyRecord> = (
  * Side-effect callback invoked during transaction commit flush after an existing record of type `S`
  * has been updated to a distinct value.
  */
-export type StoreAfterChangeHandler<S extends AnyRecord> = (
+export type StoreDidUpdateHandler<S extends AnyRecord> = (
   prev: S,
   next: S,
   source: ChangeSource
@@ -58,7 +59,7 @@ export type StoreAfterChangeHandler<S extends AnyRecord> = (
  * Returning `false` blocks deletion of that record while allowing other records in the same
  * `remove` batch to proceed.
  */
-export type StoreBeforeDeleteHandler<S extends AnyRecord> = (
+export type StoreWillDeleteHandler<S extends AnyRecord> = (
   record: S,
   source: ChangeSource
 ) => void | false;
@@ -67,16 +68,20 @@ export type StoreBeforeDeleteHandler<S extends AnyRecord> = (
  * Side-effect callback invoked during transaction commit flush after an existing record of type `S`
  * has been deleted.
  */
-export type StoreAfterDeleteHandler<S extends AnyRecord> = (
+export type StoreDidDeleteHandler<S extends AnyRecord> = (
   record: S,
   source: ChangeSource
 ) => void;
 
 /**
- * Callback invoked inside the outermost transaction flush once all pending `after*` handlers for
- * the current pass have settled.
+ * Synchronous hook invoked inside the outermost store transaction after the table hooks settle.
+ * Each pass receives the net changes since the previous pass and the source of the last table
+ * dispatch. Treat the diff as read-only. Use the store to make further changes or throw to abort.
  */
-export type StoreOperationCompleteHandler = (source: ChangeSource) => void;
+export type StoreWillCommitHandler<R extends AnyRecord = AnyRecord> = (
+  changes: RecordsDiff<R>,
+  source: ChangeSource
+) => void;
 
 function withoutFirst<T>(array: readonly T[], target: T): T[] {
   const index = array.indexOf(target);
@@ -95,19 +100,19 @@ function withoutFirst<T>(array: readonly T[], target: T): T[] {
  * @internal
  */
 export class StoreSideEffectsRegistry<R extends AnyRecord> {
-  private readonly _beforeCreateHandlers: Record<string, StoreBeforeCreateHandler<any>[] | undefined> =
-    Object.create(null) as Record<string, StoreBeforeCreateHandler<any>[] | undefined>;
-  private readonly _afterCreateHandlers: Record<string, StoreAfterCreateHandler<any>[] | undefined> =
-    Object.create(null) as Record<string, StoreAfterCreateHandler<any>[] | undefined>;
-  private readonly _beforeChangeHandlers: Record<string, StoreBeforeChangeHandler<any>[] | undefined> =
-    Object.create(null) as Record<string, StoreBeforeChangeHandler<any>[] | undefined>;
-  private readonly _afterChangeHandlers: Record<string, StoreAfterChangeHandler<any>[] | undefined> =
-    Object.create(null) as Record<string, StoreAfterChangeHandler<any>[] | undefined>;
-  private readonly _beforeDeleteHandlers: Record<string, StoreBeforeDeleteHandler<any>[] | undefined> =
-    Object.create(null) as Record<string, StoreBeforeDeleteHandler<any>[] | undefined>;
-  private readonly _afterDeleteHandlers: Record<string, StoreAfterDeleteHandler<any>[] | undefined> =
-    Object.create(null) as Record<string, StoreAfterDeleteHandler<any>[] | undefined>;
-  private _operationCompleteHandlers: StoreOperationCompleteHandler[] = [];
+  private readonly _willCreateHandlers: Record<string, StoreWillCreateHandler<any>[] | undefined> =
+    Object.create(null) as Record<string, StoreWillCreateHandler<any>[] | undefined>;
+  private readonly _didCreateHandlers: Record<string, StoreDidCreateHandler<any>[] | undefined> =
+    Object.create(null) as Record<string, StoreDidCreateHandler<any>[] | undefined>;
+  private readonly _willUpdateHandlers: Record<string, StoreWillUpdateHandler<any>[] | undefined> =
+    Object.create(null) as Record<string, StoreWillUpdateHandler<any>[] | undefined>;
+  private readonly _didUpdateHandlers: Record<string, StoreDidUpdateHandler<any>[] | undefined> =
+    Object.create(null) as Record<string, StoreDidUpdateHandler<any>[] | undefined>;
+  private readonly _willDeleteHandlers: Record<string, StoreWillDeleteHandler<any>[] | undefined> =
+    Object.create(null) as Record<string, StoreWillDeleteHandler<any>[] | undefined>;
+  private readonly _didDeleteHandlers: Record<string, StoreDidDeleteHandler<any>[] | undefined> =
+    Object.create(null) as Record<string, StoreDidDeleteHandler<any>[] | undefined>;
+  private _willCommitHandlers: StoreWillCommitHandler<R>[] = [];
   private _isEnabled = true;
 
   public isEnabled(): boolean {
@@ -118,11 +123,11 @@ export class StoreSideEffectsRegistry<R extends AnyRecord> {
     this._isEnabled = enabled;
   }
 
-  public handleBeforeCreate(record: R, source: ChangeSource): R {
+  public handleWillCreate(record: R, source: ChangeSource): R {
     if (!this._isEnabled) {
       return record;
     }
-    const handlers = this._beforeCreateHandlers[record.type];
+    const handlers = this._willCreateHandlers[record.type];
     if (handlers === undefined) {
       return record;
     }
@@ -133,11 +138,11 @@ export class StoreSideEffectsRegistry<R extends AnyRecord> {
     return current;
   }
 
-  public handleAfterCreate(record: R, source: ChangeSource): void {
+  public handleDidCreate(record: R, source: ChangeSource): void {
     if (!this._isEnabled) {
       return;
     }
-    const handlers = this._afterCreateHandlers[record.type];
+    const handlers = this._didCreateHandlers[record.type];
     if (handlers === undefined) {
       return;
     }
@@ -146,11 +151,11 @@ export class StoreSideEffectsRegistry<R extends AnyRecord> {
     }
   }
 
-  public handleBeforeChange(prev: R, next: R, source: ChangeSource): R {
+  public handleWillUpdate(prev: R, next: R, source: ChangeSource): R {
     if (!this._isEnabled) {
       return next;
     }
-    const handlers = this._beforeChangeHandlers[next.type];
+    const handlers = this._willUpdateHandlers[next.type];
     if (handlers === undefined) {
       return next;
     }
@@ -161,11 +166,11 @@ export class StoreSideEffectsRegistry<R extends AnyRecord> {
     return current;
   }
 
-  public handleAfterChange(prev: R, next: R, source: ChangeSource): void {
+  public handleDidUpdate(prev: R, next: R, source: ChangeSource): void {
     if (!this._isEnabled) {
       return;
     }
-    const handlers = this._afterChangeHandlers[next.type];
+    const handlers = this._didUpdateHandlers[next.type];
     if (handlers === undefined) {
       return;
     }
@@ -174,11 +179,11 @@ export class StoreSideEffectsRegistry<R extends AnyRecord> {
     }
   }
 
-  public handleBeforeDelete(record: R, source: ChangeSource): boolean {
+  public handleWillDelete(record: R, source: ChangeSource): boolean {
     if (!this._isEnabled) {
       return true;
     }
-    const handlers = this._beforeDeleteHandlers[record.type];
+    const handlers = this._willDeleteHandlers[record.type];
     if (handlers === undefined) {
       return true;
     }
@@ -190,11 +195,11 @@ export class StoreSideEffectsRegistry<R extends AnyRecord> {
     return true;
   }
 
-  public handleAfterDelete(record: R, source: ChangeSource): void {
+  public handleDidDelete(record: R, source: ChangeSource): void {
     if (!this._isEnabled) {
       return;
     }
-    const handlers = this._afterDeleteHandlers[record.type];
+    const handlers = this._didDeleteHandlers[record.type];
     if (handlers === undefined) {
       return;
     }
@@ -203,62 +208,66 @@ export class StoreSideEffectsRegistry<R extends AnyRecord> {
     }
   }
 
-  public handleOperationComplete(source: ChangeSource): void {
+  public hasWillCommitHandlers(): boolean {
+    return this._willCommitHandlers.length > 0;
+  }
+
+  public handleWillCommit(changes: RecordsDiff<R>, source: ChangeSource): void {
     if (!this._isEnabled) {
       return;
     }
-    const handlers = this._operationCompleteHandlers;
+    const handlers = this._willCommitHandlers;
     for (let i = 0; i < handlers.length; i++) {
-      handlers[i](source);
+      handlers[i](changes, source);
     }
   }
 
-  public registerBeforeCreate<S extends R>(
+  public registerWillCreate<S extends R>(
     type: S['type'],
-    handler: StoreBeforeCreateHandler<S>
+    handler: StoreWillCreateHandler<S>
   ): IDisposable {
-    return this._addTypedHandler(this._beforeCreateHandlers, type, handler);
+    return this._addTypedHandler(this._willCreateHandlers, type, handler);
   }
 
-  public registerAfterCreate<S extends R>(
+  public registerDidCreate<S extends R>(
     type: S['type'],
-    handler: StoreAfterCreateHandler<S>
+    handler: StoreDidCreateHandler<S>
   ): IDisposable {
-    return this._addTypedHandler(this._afterCreateHandlers, type, handler);
+    return this._addTypedHandler(this._didCreateHandlers, type, handler);
   }
 
-  public registerBeforeChange<S extends R>(
+  public registerWillUpdate<S extends R>(
     type: S['type'],
-    handler: StoreBeforeChangeHandler<S>
+    handler: StoreWillUpdateHandler<S>
   ): IDisposable {
-    return this._addTypedHandler(this._beforeChangeHandlers, type, handler);
+    return this._addTypedHandler(this._willUpdateHandlers, type, handler);
   }
 
-  public registerAfterChange<S extends R>(
+  public registerDidUpdate<S extends R>(
     type: S['type'],
-    handler: StoreAfterChangeHandler<S>
+    handler: StoreDidUpdateHandler<S>
   ): IDisposable {
-    return this._addTypedHandler(this._afterChangeHandlers, type, handler);
+    return this._addTypedHandler(this._didUpdateHandlers, type, handler);
   }
 
-  public registerBeforeDelete<S extends R>(
+  public registerWillDelete<S extends R>(
     type: S['type'],
-    handler: StoreBeforeDeleteHandler<S>
+    handler: StoreWillDeleteHandler<S>
   ): IDisposable {
-    return this._addTypedHandler(this._beforeDeleteHandlers, type, handler);
+    return this._addTypedHandler(this._willDeleteHandlers, type, handler);
   }
 
-  public registerAfterDelete<S extends R>(
+  public registerDidDelete<S extends R>(
     type: S['type'],
-    handler: StoreAfterDeleteHandler<S>
+    handler: StoreDidDeleteHandler<S>
   ): IDisposable {
-    return this._addTypedHandler(this._afterDeleteHandlers, type, handler);
+    return this._addTypedHandler(this._didDeleteHandlers, type, handler);
   }
 
-  public registerOperationComplete(handler: StoreOperationCompleteHandler): IDisposable {
-    this._operationCompleteHandlers = [...this._operationCompleteHandlers, handler];
+  public registerWillCommit(handler: StoreWillCommitHandler<R>): IDisposable {
+    this._willCommitHandlers = [...this._willCommitHandlers, handler];
     return toDisposable(() => {
-      this._operationCompleteHandlers = withoutFirst(this._operationCompleteHandlers, handler);
+      this._willCommitHandlers = withoutFirst(this._willCommitHandlers, handler);
     });
   }
 

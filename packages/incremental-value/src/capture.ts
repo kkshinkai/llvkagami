@@ -47,7 +47,7 @@ export class CaptureSession implements IReader {
   public read<T>(value: IIncrementalValueWithDiff<T, any>): T {
     this._ensureValid();
     if (!isGraphParentNode<T, any>(value)) {
-      return value.get();
+      return value.read(undefined);
     }
     this._ensureSameContext(value);
     try {

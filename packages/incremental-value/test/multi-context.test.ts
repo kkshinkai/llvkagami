@@ -30,7 +30,7 @@ describe('multi-instance IncrementalContext isolation', () => {
       { name: 'crossRead' }
     );
 
-    expect(() => crossRead.get()).toThrow(
+    expect(() => crossRead.read(undefined)).toThrow(
       "Cannot read 'computedB' from a different IncrementalContext than 'crossRead'"
     );
     // Must reject BEFORE evaluating `computedB` or adding `crossRead` to `computedB._children`.
@@ -72,7 +72,7 @@ describe('multi-instance IncrementalContext isolation', () => {
     const triggerA = new WritableValue(contextA, 1, { name: 'triggerA' });
 
     const snapshotInA = new ComputedValue(contextA, (reader) => {
-      return triggerA.read(reader) + derivedB.get() + sourceB.read(undefined) - sourceB.get();
+      return triggerA.read(reader) + derivedB.read(undefined) + sourceB.read(undefined) - sourceB.read(undefined);
     });
 
     const seenA: number[] = [];
@@ -121,12 +121,12 @@ describe('multi-instance IncrementalContext isolation', () => {
       productB.read(reader);
     });
 
-    expect(productA.get()).toBe(10);
-    expect(productB.get()).toBe(15);
+    expect(productA.read(undefined)).toBe(10);
+    expect(productB.read(undefined)).toBe(15);
     expect(diffsA).toEqual([RESET_VALUE]);
 
     valueA.set(4);
-    expect(productA.get()).toBe(20);
+    expect(productA.read(undefined)).toBe(20);
     expect(diffsA).toEqual([RESET_VALUE, EMPTY_ARRAY]);
     expect(sharedConstant.getDiffSince(contextA.getRevision())).toBe(EMPTY_ARRAY);
     expect(sharedConstant.getDiffSince(contextB.getRevision())).toBe(EMPTY_ARRAY);
@@ -192,8 +192,8 @@ describe('multi-instance IncrementalContext isolation', () => {
       txA.dispose();
     }
 
-    expect(a.get()).toBe('a0');
-    expect(b.get()).toBe('b1');
+    expect(a.read(undefined)).toBe('a0');
+    expect(b.read(undefined)).toBe('b1');
 
     // A reaction running inside contextA mutating contextB flushes contextB without corrupting contextA's queues.
     const chainedA = new WritableValue(contextA, 'c0');
@@ -210,7 +210,7 @@ describe('multi-instance IncrementalContext isolation', () => {
     });
 
     a.set('a2');
-    expect(b.get()).toBe('b2');
+    expect(b.read(undefined)).toBe('b2');
     expect(logB).toEqual(['b0', 'b1', 'b2']);
     expect(logChainedA).toEqual(['c0', 'c2']);
 

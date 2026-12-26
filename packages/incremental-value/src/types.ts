@@ -5,20 +5,79 @@ import type { RESET_VALUE } from './constants.js';
 import type { IncrementalContext, Revision } from './incremental-context.js';
 
 /**
- * Value-object contract consulted by default change detection when strict (`===`) and `Object.is`
- * comparisons report inequality.
- *
- * Only the **previous** value's `equals` method is called (`previous.equals(next)`).
+ * Value-object contract for explicit structural or value equality via
+ * {@link EqualityComparer.forEquatable}.
  */
 export interface IEquatable<T> {
   equals(other: T): boolean;
 }
 
 /**
- * Custom comparator deciding whether `a` (the previous value) and `b` (the candidate new value)
+ * Comparator deciding whether `a` (the previous value) and `b` (the candidate new value)
  * represent the same logical value.
  */
 export type EqualityComparer<T> = (a: T, b: T) => boolean;
+
+/**
+ * Standard shallow {@link EqualityComparer} building blocks modeled after VS Code's
+ * `observableInternal` / `equals` design (intentionally omitting implicit `.equals()` probing and
+ * recursive deep structural comparison).
+ */
+export namespace EqualityComparer {
+  /**
+   * Default shallow comparator using strict `===` identity with `NaN` self-equality
+   * (`SameValueZero`). Never invokes `.equals()` implicitly.
+   */
+  export function strict<T>(a: T, b: T): boolean {
+    return a === b || (a !== a && b !== b);
+  }
+
+  /**
+   * Returns a comparator that short-circuits on `===` and delegates to `a.equals(b)` for types
+   * statically implementing {@link IEquatable}.
+   */
+  export function forEquatable<T extends IEquatable<T>>(): EqualityComparer<T> {
+    return (a, b) => a === b || a.equals(b);
+  }
+
+  /**
+   * Lifts `comparer` over `null` and `undefined`, checking nullish identity first before
+   * delegating non-nullish pairs to `comparer`.
+   */
+  export function forNullable<T>(
+    comparer: EqualityComparer<T>
+  ): EqualityComparer<T | null | undefined> {
+    return (a, b) => {
+      if (a === null || a === undefined || b === null || b === undefined) {
+        return a === b;
+      }
+      return comparer(a, b);
+    };
+  }
+
+  /**
+   * Returns a shallow, ordered element-by-element array comparator using `itemComparer`
+   * (defaulting to {@link EqualityComparer.strict}).
+   */
+  export function forArray<T>(
+    itemComparer: EqualityComparer<T> = strict
+  ): EqualityComparer<readonly T[]> {
+    return (a, b) => {
+      if (a === b) {
+        return true;
+      }
+      if (a.length !== b.length) {
+        return false;
+      }
+      for (let i = 0; i < a.length; i++) {
+        if (!itemComparer(a[i], b[i])) {
+          return false;
+        }
+      }
+      return true;
+    };
+  }
+}
 
 /**
  * Computes a sequential diff entry describing the transition from `previousValue` to `nextValue`.
@@ -34,7 +93,8 @@ export type ComputeDiff<T, TDiff> = (previousValue: T, nextValue: T) => TDiff | 
  *
  * When a `ComputedValue` has `historyLength` configured, returning `WithDiff.of(nextValue, diff)`
  * records `diff` directly in the history buffer without invoking `ValueOptions.computeDiff`.
- * Calling `get()` or `read(reader)` on the `ComputedValue` always unwraps and returns `value`.
+ * Calling `read(reader)` or `read(undefined)` on the `ComputedValue` always unwraps and returns
+ * `value`.
  *
  * @example
  * ```ts
@@ -80,8 +140,8 @@ export class WithDiff<T, TDiff> {
  *   from any reader.
  * - Pass `reader` down helper or model query methods (`model.readZoom(reader)`) to subscribe the
  *   enclosing computation or reaction to every value read along that call path.
- * - Pass `undefined` (or call `value.get()`) when reading a value intentionally without recording
- *   a dependency.
+ * - Pass `undefined` (`value.read(undefined)`) when reading a value intentionally without
+ *   recording a dependency.
  */
 export interface IReader {
   /**
@@ -156,14 +216,14 @@ export interface IIncrementalValueWithDiff<T, TDiff = unknown> {
   getName(): string;
 
   /**
-   * Evaluates and returns the current value **without** capturing a dependency.
-   */
-  get(): T;
-
-  /**
    * Evaluates and returns the current value, registering `this` on `reader` when `reader` is
-   * defined, or delegating to {@link get} when `reader` is `undefined`.
+   * defined, or performing an explicit untracked read when `reader` is `undefined`.
    */
+  // NOTE(2026-12-16): `read(reader: IReader | undefined)` intentionally replaces a zero-argument
+  // `get()` method. Keeping `reader` as a required positional parameter forces untracked callers to
+  // write `read(undefined)` explicitly—declaring at the call site that dependency capture is
+  // intentionally skipped—while letting upstream and downstream APIs forward `reader` uniformly
+  // without duplicating tracked and untracked method pairs.
   read(reader: IReader | undefined): T;
 
   /**
@@ -286,8 +346,9 @@ export interface ValueOptions<T, TDiff = unknown> {
   readonly computeDiff?: ComputeDiff<T, TDiff>;
 
   /**
-   * Custom equality comparator overriding default equality (`===`, `Object.is`, and
-   * `previous.equals(next)`).
+   * Custom equality comparator overriding default {@link EqualityComparer.strict} comparison.
+   * Use {@link EqualityComparer.forEquatable}, {@link EqualityComparer.forNullable}, or
+   * {@link EqualityComparer.forArray} for explicit value or shallow array deduplication.
    */
   readonly isEqual?: EqualityComparer<T>;
 }

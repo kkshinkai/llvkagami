@@ -1,15 +1,14 @@
 import type { IDisposable } from '@llvkagami/lifecycle';
 import { AbstractIncrementalValue } from './abstract-incremental-value.js';
 import { EMPTY_ARRAY, RESET_VALUE } from './constants.js';
-import { equals } from './helpers.js';
 import { HistoryBuffer } from './history-buffer.js';
 import type { IncrementalContext } from './incremental-context.js';
-import type {
-  ComputeDiff,
+import {
   EqualityComparer,
-  IWritableIncrementalValue,
-  RollbackTarget,
-  ValueOptions,
+  type ComputeDiff,
+  type IWritableIncrementalValue,
+  type RollbackTarget,
+  type ValueOptions,
 } from './types.js';
 
 /**
@@ -18,10 +17,10 @@ import type {
  * participate in `Transaction` rollback, and notify downstream reactions.
  *
  * Equality and no-op semantics:
- * - Setting a value equal to the current value (via `options?.isEqual`, else `===`, `Object.is`, or
- *   `current.equals(next)`) is a complete no-op: the existing object reference is kept, the context
- *   revision does not advance, no history entry is recorded, and no downstream reaction is
- *   scheduled.
+ * - Setting a value equal to the current value (via `options?.isEqual`, defaulting to
+ *   {@link EqualityComparer.strict}) is a complete no-op: the existing object reference is kept,
+ *   the context revision does not advance, no history entry is recorded, and no downstream reaction
+ *   is scheduled.
  *
  * @example
  * ```ts
@@ -66,7 +65,7 @@ export class WritableValue<T, TDiff = unknown>
     this._name = options?.name || 'WritableValue';
     this._current = initialValue;
     this._lastChangedEpoch = context._epoch;
-    this._isEqual = options?.isEqual ?? equals;
+    this._isEqual = options?.isEqual ?? EqualityComparer.strict;
     if (options?.historyLength) {
       this._historyBuffer = new HistoryBuffer<TDiff>(options.historyLength);
     }
@@ -75,10 +74,6 @@ export class WritableValue<T, TDiff = unknown>
 
   public getName(): string {
     return this._name;
-  }
-
-  public get(): T {
-    return this._current;
   }
 
   public set(value: T, diff?: TDiff): T {
