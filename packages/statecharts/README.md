@@ -114,6 +114,16 @@ The [complete tool](examples/dragging.ts) separates a reusable state class from 
 drag session. Its [tests](test/dragging.test.ts) observe the preview across consecutive
 drags and verify that two charts can share the same state definitions.
 
+The [note board](examples/board-drag.ts) adds `@llvkagami/incremental-store`.
+The note and its arrow share the `shape` table. Both follow one preview cell during
+a drag. Cancel discards the preview. Drop commits position and column membership in
+one explicit store transaction. The [board tests](test/board-drag.test.ts) exercise
+undo, cancellation and a rejected drop.
+
+Use `ctx.register` for activation resources. Ending a history group there can miss
+the final write because disposal precedes Store notifications. The board avoids
+that ordering dependency by writing the document only on drop.
+
 ## License
 
 [MIT](../../LICENSE)

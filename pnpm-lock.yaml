@@ -55,6 +55,10 @@ importers:
       '@llvkagami/lifecycle':
         specifier: workspace:*
         version: link:../lifecycle
+    devDependencies:
+      '@llvkagami/incremental-store':
+        specifier: workspace:*
+        version: link:../incremental-store
 
 packages:
 

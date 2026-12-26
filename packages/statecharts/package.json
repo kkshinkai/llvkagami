@@ -35,5 +35,8 @@
     "@llvkagami/event": "workspace:*",
     "@llvkagami/incremental-value": "workspace:*",
     "@llvkagami/lifecycle": "workspace:*"
+  },
+  "devDependencies": {
+    "@llvkagami/incremental-store": "workspace:*"
   }
 }
