@@ -5,77 +5,103 @@ Object-oriented Harel and W3C SCXML hierarchical and orthogonal statecharts inte
 ## Install
 
 ```bash
-npm install @llvkagami/statecharts
+npm install @llvkagami/statecharts @llvkagami/incremental-value
 ```
 
-## Example
+## Drag a sticky note
+
+Give the model and the chart the same `IncrementalContext`. The model owns a stable
+position cell. The chart owns the active states. A preview can subscribe to both.
 
 ```ts
-import { IncrementalContext, WritableValue } from '@llvkagami/incremental-value';
-import {
-  AtomicState,
-  CompoundState,
-  ParallelState,
-  Statechart,
-} from '@llvkagami/statecharts';
+import { Autorun, IncrementalContext, WritableValue } from '@llvkagami/incremental-value';
+import { AtomicState, CompoundState, Statechart } from '@llvkagami/statecharts';
 
-class PointerDownEvent {
+class PointerPosition {
   public readonly x: number;
-  public readonly y: number;
 
-  public constructor(x: number, y: number) {
+  public constructor(x: number) {
     this.x = x;
-    this.y = y;
   }
 }
 
-class PointerMoveEvent {
-  public readonly x: number;
-  public readonly y: number;
+class Down extends PointerPosition {}
+class Move extends PointerPosition {}
+class Up {}
+class Cancel {}
 
-  public constructor(x: number, y: number) {
-    this.x = x;
-    this.y = y;
-  }
+interface IPress {
+  readonly origin: number;
+  readonly initialX: number;
 }
-
-class PointerUpEvent {}
 
 const context = new IncrementalContext();
-const dragX = new WritableValue<number>(context, 0);
-const dragY = new WritableValue<number>(context, 0);
-
+const x = new WritableValue(context, 80);
 const idle = new AtomicState('idle');
-const dragging = new AtomicState('dragging');
-
-idle.addTransition(PointerDownEvent, dragging, {
-  action: (_ctx, event) => {
-    dragX.set(event.x);
-    dragY.set(event.y);
+const pressed = new AtomicState<IPress>('pressed');
+const dragging = new AtomicState<IPress>('dragging', {
+  onEnter: ctx => {
+    const move = ctx.getEvent();
+    const press = ctx.getData();
+    if (move instanceof Move) {
+      x.set(press.initialX + move.x - press.origin);
+    }
+  },
+  onExit: ctx => {
+    if (!(ctx.getEvent() instanceof Up)) {
+      x.set(ctx.getData().initialX);
+    }
   },
 });
 
-dragging
-  .addInternalTransition(PointerMoveEvent, {
-    action: (_ctx, event) => {
-      dragX.set(event.x);
-      dragY.set(event.y);
-    },
-  })
-  .addTransition(PointerUpEvent, idle);
+idle.addTransition(Down, pressed, {
+  createData: (_ctx, down) => ({ origin: down.x, initialX: x.read(undefined) }),
+});
+pressed.addTransition(Move, dragging, {
+  guard: (ctx, move) => Math.abs(move.x - ctx.getData().origin) >= 4,
+  createData: ctx => ctx.getData(),
+});
+dragging.addInternalTransition(Move, {
+  action: (ctx, move) => x.set(ctx.getData().initialX + move.x - ctx.getData().origin),
+});
+pressed.addTransition(Up, idle).addTransition(Cancel, idle);
+dragging.addTransition(Up, idle).addTransition(Cancel, idle);
 
-const toolRegion = new CompoundState('tool').addChildren(idle, dragging).setInitial(idle);
-const root = new ParallelState('editor').addRegion(toolRegion);
-
+const root = new CompoundState('tool').addChildren(idle, pressed, dragging).setInitial(idle);
 const chart = new Statechart({ root, context });
 chart.start();
+const preview = new Autorun(context, reader => {
+  console.log(chart.readIsIn(dragging, reader) ? x.read(reader) : null);
+});
 
-chart.send(new PointerDownEvent(10, 20));
-chart.send(new PointerMoveEvent(45, 60));
-chart.send(new PointerUpEvent());
-
+chart.send(new Down(100));
+chart.send(new Move(105)); // 85, including the move that crossed the threshold
+chart.send(new Move(112)); // 92
+chart.send(new Cancel());  // null, with x restored to 80
+preview.dispose();
 chart.dispose();
 ```
+
+## Reading and changing state
+
+- Pass `reader` to track a dependency and `undefined` for an untracked read. Use
+  `readIsIn` for membership and `readActivationId` to distinguish re-entry.
+- Use `readActiveChild` for a compound state. `readActiveAtomicStates`,
+  `readActivePaths` and `readActiveConfiguration` cover parallel regions.
+- Use `send` for transitions. A selected edge's `createData` can reuse immutable
+  input or build a new session. Use `createDefaultData` for implicit entry and history.
+- Exit hooks run before actions and entries. The outermost commit releases retired
+  resources and reports transitions before reactive effects run. Abort restores the
+  previous configuration and releases provisional resources. Only writes in the same
+  incremental context roll back automatically.
+
+When migrating, replace `chart.isIn(node)` and `ctx.isIn(node)` with
+`readIsIn(node, undefined)` on the same receiver. To check whether the chart is running,
+read the root's membership. Pass a reader instead of `undefined` in a reactive computation.
+
+The [complete tool](examples/dragging.ts) separates a reusable state class from each
+drag session. Its [tests](test/dragging.test.ts) observe the preview across consecutive
+drags and verify that two charts can share the same state definitions.
 
 ## License
 

@@ -18,6 +18,7 @@ export type {
   IStatechartContext,
   IStatechartOptions,
   IStatechartStepEvent,
+  IStateContext,
   IStateEnterContext,
   ITimerScheduler,
   ITransitionOptions,

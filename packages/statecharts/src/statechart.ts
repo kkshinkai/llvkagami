@@ -1,8 +1,10 @@
 import { Emitter, type Event } from '@llvkagami/event';
 import {
+  ComputedValue,
   IncrementalContext,
   WritableValue,
   type IReader,
+  type Transaction,
 } from '@llvkagami/incremental-value';
 import { AbstractDisposable, DisposableStore, type IDisposable } from '@llvkagami/lifecycle';
 import {
@@ -22,6 +24,7 @@ import {
   type IStatechartContext,
   type IStatechartOptions,
   type IStatechartStepEvent,
+  type IStateContext,
   type IStateEnterContext,
   type ITimerScheduler,
   type TransitionKind,
@@ -39,6 +42,9 @@ interface StateDescriptor {
    */
   readonly path: readonly AbstractStateNode[];
   readonly isAtomic: boolean;
+  readonly activationId: WritableValue<number | null>;
+  readonly active: ComputedValue<boolean>;
+  activeChild?: ComputedValue<AbstractStateNode | null>;
 }
 
 type ExternalQueueItem =
@@ -55,13 +61,26 @@ interface ExecutableTransition {
   readonly target: TransitionTarget | null;
   readonly internal: boolean;
   readonly kind: TransitionKind;
-  readonly action: ((ctx: IStatechartContext, event: object) => void) | undefined;
+  readonly action?: TransitionRecord['action'];
+  readonly createData?: TransitionRecord['createData'];
+}
+
+interface StateActivation {
+  data: unknown;
+  elapsed?: DelayedTransitionRecord[];
+  readonly store: DisposableStore;
+  readonly context: IStateContext<unknown>;
+}
+
+interface HistorySnapshot {
+  readonly child: AbstractStateNode;
+  readonly leaves: readonly AbstractStateNode[];
 }
 
 interface EntryPlan {
   readonly statesToEnter: AbstractStateNode[];
-  readonly initialActions: Map<CompoundState, (ctx: IStatechartContext) => void>;
-  readonly defaultHistoryActions: Map<CompoundState, (ctx: IStatechartContext) => void>;
+  readonly initialActions: Map<CompoundState<unknown>, (ctx: IStatechartContext) => void>;
+  readonly defaultHistoryActions: Map<CompoundState<unknown>, (ctx: IStatechartContext) => void>;
 }
 
 /**
@@ -73,16 +92,31 @@ interface EntryPlan {
  * - Hierarchical XOR ({@link CompoundState}) and orthogonal AND ({@link ParallelState}) states.
  * - Shallow and deep {@link HistoryState} restoration, {@link FinalState} completion transitions,
  *   eventless transitions, state-scoped delayed transitions, and deferred external events.
- * - Automatic per-activation {@link DisposableStore} cleanup upon state exit.
- * - Zero-allocation internal transition fast path for high-frequency input streams.
+ * - Per-activation data and {@link DisposableStore} cleanup upon state exit.
+ * - Internal transitions reuse their source activation for high-frequency input streams.
+ *
+ * The interpreter owns a stable activation-id cell per state. All configuration queries
+ * derive from these cells. Pass an IReader for reactive reads or `undefined` for a one-time
+ * read. A nested macrostep sees tentative changes and rolls back independently on failure.
+ * An outer abort restores the old activations, registered resources, history and deferred
+ * inputs. Plain object mutations and effects outside the context cannot be undone.
+ *
+ * Factories run before exits. Actions see source data after exit hooks, and entry hooks
+ * receive the new data. State events describe committed steps, including intermediate
+ * transitions invisible to a UI observing only final membership. Use `createDefaultData`
+ * to rebuild data for implicit entry, including history restoration.
  */
 export class Statechart extends AbstractDisposable {
+  /** Fires for each committed change of configuration, in execution order. */
   public readonly onDidTransition: Event<IStatechartStepEvent>;
+  /** Fires for each committed entry. The state may already have exited in a later microstep. */
   public readonly onDidEnterState: Event<AbstractStateNode>;
+  /** Fires after a committed exit releases its registered resources. */
   public readonly onDidExitState: Event<AbstractStateNode>;
+  /** Reports external events left unhandled by a committed macrostep. */
   public readonly onDidUnhandledEvent: Event<object>;
 
-  private readonly _root: CompoundState | ParallelState;
+  private readonly _root: CompoundState<unknown> | ParallelState<unknown>;
   private readonly _context: IncrementalContext;
   private readonly _timerScheduler: ITimerScheduler;
 
@@ -94,26 +128,27 @@ export class Statechart extends AbstractDisposable {
   private readonly _descriptors: Map<AbstractStateNode, StateDescriptor>;
   private readonly _allNodesByDocOrder: AbstractStateNode[];
 
-  private readonly _activeStates: Set<AbstractStateNode>;
-  private _activeAtomicCache: AbstractStateNode[] | null;
-  private readonly _activationStores: Map<AbstractStateNode, DisposableStore>;
-  private readonly _activeActivationIds: Map<AbstractStateNode, number>;
+  private readonly _configuration: ComputedValue<ReadonlySet<AbstractStateNode>>;
+  private readonly _leafStates: readonly AbstractStateNode[];
+  private readonly _activeLeaves: ComputedValue<readonly AbstractStateNode[]>;
+  private readonly _activePaths: ComputedValue<readonly (readonly AbstractStateNode[])[]>;
+  // Resources are indexed by activation identity. They may outlive a provisional exit.
+  private readonly _activations: Map<number, StateActivation>;
+  private readonly _dataStates: Set<AbstractStateNode>;
+  private _currentEvent: object | null;
   private _nextActivationId: number;
 
-  private readonly _shallowHistory: Map<CompoundState, AbstractStateNode>;
-  private readonly _deepHistory: Map<CompoundState, ReadonlySet<AbstractStateNode>>;
-
-  private readonly _reactiveActiveFlags: Map<AbstractStateNode, WritableValue<boolean>>;
+  private readonly _history: Map<CompoundState<unknown>, WritableValue<HistorySnapshot | null>>;
 
   private readonly _internalQueue: object[];
   private readonly _externalQueue: ExternalQueueItem[];
-  private readonly _deferredQueue: object[];
+  private readonly _deferredQueue: WritableValue<readonly object[]>;
   private readonly _pendingCompletions: AbstractParentStateNode[];
 
   private readonly _callbackContext: IStatechartContext;
 
-  private _started: boolean;
-  private _inMacrostep: boolean;
+  private _step: Transaction | null;
+  private _stepSources: readonly AbstractStateNode[] | undefined;
   private _disposed: boolean;
 
   public constructor(options: IStatechartOptions) {
@@ -135,30 +170,27 @@ export class Statechart extends AbstractDisposable {
     this._descriptors = new Map<AbstractStateNode, StateDescriptor>();
     this._allNodesByDocOrder = [];
 
-    this._activeStates = new Set<AbstractStateNode>();
-    this._activeAtomicCache = null;
-    this._activationStores = new Map<AbstractStateNode, DisposableStore>();
-    this._activeActivationIds = new Map<AbstractStateNode, number>();
+    this._activations = new Map();
+    this._dataStates = new Set();
+    this._currentEvent = null;
     this._nextActivationId = 1;
-
-    this._shallowHistory = new Map<CompoundState, AbstractStateNode>();
-    this._deepHistory = new Map<CompoundState, ReadonlySet<AbstractStateNode>>();
-    this._reactiveActiveFlags = new Map<AbstractStateNode, WritableValue<boolean>>();
+    this._history = new Map();
 
     this._internalQueue = [];
     this._externalQueue = [];
-    this._deferredQueue = [];
+    this._deferredQueue = new WritableValue<readonly object[]>(this._context, [], {
+      name: 'Statechart.deferredEvents',
+    });
     this._pendingCompletions = [];
 
-    this._started = false;
-    this._inMacrostep = false;
+    this._step = null;
     this._disposed = false;
 
     this._callbackContext = {
       getIncrementalContext: (): IncrementalContext => this._context,
-      isIn: (state: AbstractStateNode): boolean => this._activeStates.has(state),
+      readIsIn: (state, reader) => this.readIsIn(state, reader),
       raise: (event: object): void => {
-        if (!this._inMacrostep) {
+        if (!this._step?.isActive()) {
           throw new Error('IStatechartContext.raise() can only be called during an active macrostep.');
         }
         this._internalQueue.push(event);
@@ -169,12 +201,30 @@ export class Statechart extends AbstractDisposable {
     };
 
     this._indexAndValidateTree();
+    this._configuration = new ComputedValue<ReadonlySet<AbstractStateNode>>(
+      this._context,
+      reader => this._collectConfiguration(reader),
+      { name: 'Statechart.configuration' },
+    );
+    this._leafStates = this._allNodesByDocOrder.filter(state => this._descriptors.get(state)!.isAtomic);
+    this._activeLeaves = new ComputedValue<readonly AbstractStateNode[]>(
+      this._context,
+      reader => this._collectActiveLeaves(reader),
+      { name: 'Statechart.activeAtomicStates' },
+    );
+    // The interpreter consumes the stable leaves on every input, even without a UI.
+    this._register(this._activeLeaves.keepObserved());
+    this._activePaths = new ComputedValue<readonly (readonly AbstractStateNode[])[]>(
+      this._context,
+      reader => this._collectPaths(reader),
+      { name: 'Statechart.activePaths' },
+    );
   }
 
   /**
    * Returns the root composite or parallel state node of this statechart.
    */
-  public getRoot(): CompoundState | ParallelState {
+  public getRoot(): CompoundState<unknown> | ParallelState<unknown> {
     return this._root;
   }
 
@@ -186,66 +236,72 @@ export class Statechart extends AbstractDisposable {
   }
 
   /**
-   * Returns `true` if {@link start} has been called and the statechart has not been stopped or
-   * disposed.
+   * Reads the current activation identity, or `null` while inactive. Identities are local
+   * to this interpreter. An external self-transition replaces the identity. An internal
+   * transition retains it. Use {@link readIsIn} for a boolean subscription.
    */
-  public isStarted(): boolean {
-    return this._started && !this._disposed;
+  public readActivationId(state: AbstractStateNode, reader: IReader | undefined): number | null {
+    return this._descriptor(state).activationId.read(reader);
   }
 
   /**
-   * Returns `true` if `state` is currently active (non-reactive).
-   */
-  public isIn(state: AbstractStateNode): boolean {
-    return this._activeStates.has(state);
-  }
-
-  /**
-   * Reads whether `state` is currently active, recording a reactive dependency on `reader` when
-   * supplied.
+   * Reads membership in the active configuration. Pass a reader to track membership
+   * without subscribing to identity changes, or `undefined` for an untracked read.
    *
-   * Backed by a lazily allocated per-state {@link WritableValue} so observers only
-   * recompute when `state` itself enters or exits, unaffected by unrelated transitions or
-   * internal transitions.
+   * @example
+   * ```ts
+   * const showHandles = new ComputedValue(context, reader =>
+   *   chart.readIsIn(selecting, reader) && !chart.readIsIn(dragging, reader)
+   * );
+   * ```
    */
-  public readIsIn(state: AbstractStateNode, reader?: IReader): boolean {
-    this._assertKnownState(state);
-    let signal = this._reactiveActiveFlags.get(state);
-    if (signal === undefined) {
-      signal = new WritableValue<boolean>(this._context, this._activeStates.has(state), {
-        name: `Statechart.isIn(${state.getId()})`,
-      });
-      this._reactiveActiveFlags.set(state, signal);
-    }
-    return signal.read(reader);
+  public readIsIn(state: AbstractStateNode, reader: IReader | undefined): boolean {
+    const descriptor = this._descriptor(state);
+    // The interpreter sees intermediate exits. Keep them out of a UI computation's cache.
+    return reader === undefined
+      ? descriptor.activationId.read(undefined) !== null
+      : descriptor.active.read(reader);
   }
 
   /**
-   * Returns a read-only view of all currently active state nodes (including active ancestor
-   * compound and parallel states).
+   * Returns the active direct child of an exclusive state, or `null` if none is active.
+   * Parallel regions have independent paths, available via {@link readActivePaths}.
    */
-  public getActiveConfiguration(): ReadonlySet<AbstractStateNode> {
-    return this._activeStates;
+  public readActiveChild(
+    state: CompoundState<unknown>,
+    reader: IReader | undefined,
+  ): AbstractStateNode | null {
+    const descriptor = this._descriptor(state);
+    if (reader === undefined) {
+      return this._findActiveChild(state, undefined);
+    }
+    descriptor.activeChild ??= new ComputedValue<AbstractStateNode | null>(
+      this._context,
+      r => this._findActiveChild(state, r),
+      { name: `Statechart.activeChild(${state.getId()})` },
+    );
+    return descriptor.activeChild.read(reader);
   }
 
-  /**
-   * Returns all currently active atomic (leaf) state nodes ordered by document order.
-   */
-  public getActiveAtomicStates(): readonly AbstractStateNode[] {
-    if (this._activeAtomicCache === null) {
-      const atomics: AbstractStateNode[] = [];
-      for (let i = 0; i < this._allNodesByDocOrder.length; i++) {
-        const node = this._allNodesByDocOrder[i]!;
-        if (this._activeStates.has(node)) {
-          const desc = this._descriptors.get(node)!;
-          if (desc.isAtomic) {
-            atomics.push(node);
-          }
-        }
-      }
-      this._activeAtomicCache = atomics;
-    }
-    return this._activeAtomicCache;
+  /** Reads all active states including their ancestors in document order. */
+  public readActiveConfiguration(reader: IReader | undefined): ReadonlySet<AbstractStateNode> {
+    return reader === undefined && this._context.isInTransaction()
+      ? this._collectConfiguration(undefined)
+      : this._configuration.read(reader);
+  }
+
+  /** Reads an immutable, document-ordered list of active leaves, including final states. */
+  public readActiveAtomicStates(reader: IReader | undefined): readonly AbstractStateNode[] {
+    return reader === undefined && this._context.isInTransaction()
+      ? this._collectActiveLeaves(undefined)
+      : this._activeLeaves.read(reader);
+  }
+
+  /** Reads one root-to-leaf path per active leaf, in document order. */
+  public readActivePaths(reader: IReader | undefined): readonly (readonly AbstractStateNode[])[] {
+    return reader === undefined && this._context.isInTransaction()
+      ? this._collectPaths(undefined)
+      : this._activePaths.read(reader);
   }
 
   /**
@@ -254,13 +310,10 @@ export class Statechart extends AbstractDisposable {
    */
   public start(): void {
     this._assertNotDisposed();
-    if (this._started) {
+    if (this.readIsIn(this._root, undefined)) {
       return;
     }
-    this._started = true;
-    this._inMacrostep = true;
-    const tx = this._context.joinOrBeginTransaction();
-    try {
+    this._runStep(() => {
       const plan: EntryPlan = {
         statesToEnter: [],
         initialActions: new Map(),
@@ -269,108 +322,139 @@ export class Statechart extends AbstractDisposable {
       const planSet = new Set<AbstractStateNode>();
       this._addDescendantStatesToEnter(this._root, planSet, plan);
       const orderedEntries = this._sortByDocOrderAsc(planSet);
-      this._enterStates(orderedEntries, plan);
-      this._onDidTransition.fire({
-        event: null,
-        exited: [],
-        entered: orderedEntries,
-      });
+      const data = this._prepareEntryData(orderedEntries, [], null);
+      this._enterStates(orderedEntries, plan, data);
+      this._reportTransition({ event: null, exited: [], entered: orderedEntries });
       this._stabilizeAutomaticMicrosteps();
-      tx.commit();
-    } finally {
-      tx.dispose();
-      this._inMacrostep = false;
-    }
+    });
     this._drainExternalQueue();
   }
 
   /**
-   * Exits all currently active states in bottom-up reverse document order, disposing all active
-   * state disposables and clearing pending event queues.
+   * Exits in reverse document order. An enclosing transaction may still roll back the
+   * stop, restoring the previous activations, deferred inputs and resources.
    */
   public stop(): void {
-    if (!this._started || this._disposed) {
+    if (this._disposed || !this.readIsIn(this._root, undefined)) {
       return;
     }
-    this._internalQueue.length = 0;
-    this._externalQueue.length = 0;
-    this._deferredQueue.length = 0;
-    this._pendingCompletions.length = 0;
-
-    this._inMacrostep = true;
-    const tx = this._context.joinOrBeginTransaction();
-    try {
-      const toExit = this._sortByDocOrderDesc(this._activeStates);
+    this._runStep(() => {
+      const toExit = this._sortByDocOrderDesc(this.readActiveConfiguration(undefined));
       this._captureHistoryBeforeExit(toExit);
-      this._exitStates(toExit);
-      this._started = false;
-      tx.commit();
-    } finally {
-      tx.dispose();
-      this._inMacrostep = false;
-    }
+      this._exitStatesAndRunActions(toExit, [], null);
+      this._deferredQueue.set([]);
+      this._externalQueue.length = 0;
+    });
   }
 
   /**
-   * Dispatches an external `event` to the statechart.
-   *
-   * If a macrostep is already executing, `event` is appended to the FIFO external queue and
-   * processed in its own macrostep once the current macrostep reaches run-to-completion.
+   * Dispatches an external event. Events sent during a macrostep run in FIFO order once
+   * that step has stabilized. A throwing callback aborts the current savepoint.
    */
   public send(event: object): void {
-    if (this._disposed || !this._started) {
+    if (this._disposed || (!this._step?.isActive() && !this.readIsIn(this._root, undefined))) {
       return;
     }
     this._externalQueue.push({ kind: 'event', event });
-    if (!this._inMacrostep) {
+    if (this._step === null) {
       this._drainExternalQueue();
     }
   }
 
+  /** Permanently releases even provisional resources. A later abort cannot restart this chart. */
   public override dispose(): void {
     if (this._disposed) {
       return;
     }
-    if (this._started) {
-      this.stop();
-    }
+    this.stop();
     this._disposed = true;
-    this._reactiveActiveFlags.clear();
+    // Disposal is terminal even while an enclosing transaction is outstanding.
+    for (const id of this._activations.keys()) {
+      this._releaseActivation(id);
+    }
     super.dispose();
   }
 
-  private _drainExternalQueue(): void {
-    while (this._started && !this._disposed && this._externalQueue.length > 0) {
-      const item = this._externalQueue.shift()!;
-      this._inMacrostep = true;
-      const tx = this._context.joinOrBeginTransaction();
+  private _runStep(operation: () => void): void {
+    if (this._step !== null) {
+      throw new Error('A statechart lifecycle operation cannot interrupt a macrostep.');
+    }
+    // Reuse the last stable projection until a transition changes membership. During a
+    // savepoint, route from the tentative ids without publishing intermediate leaves.
+    if (!this._context.isInTransaction()) {
+      this._stepSources = this._activeLeaves.read(undefined);
+    }
+    const tx = this._context.beginTransaction();
+    this._step = tx;
+    try {
+      operation();
+      tx.commit();
+    } catch (error) {
+      this._externalQueue.length = 0;
+      throw error;
+    } finally {
       try {
-        if (item.kind === 'event') {
-          this._processExternalEventMacrostep(item.event);
-        } else {
-          this._processDelayedTransitionMacrostep(item.state, item.activationId, item.record);
-        }
-        tx.commit();
-      } finally {
         tx.dispose();
-        this._inMacrostep = false;
+      } finally {
+        this._currentEvent = null;
+        this._internalQueue.length = 0;
+        this._pendingCompletions.length = 0;
+        this._stepSources = undefined;
+        this._step = null;
       }
     }
   }
 
-  private _processExternalEventMacrostep(event: object): void {
-    const selected = this._selectEventTransitions(event);
-    if (selected.length > 0) {
-      const configChanged = this._executeSelectedTransitions(selected, event);
-      if (configChanged) {
-        this._requeueReleasedDeferredEvents();
-      }
-      this._stabilizeAutomaticMicrosteps();
-    } else if (this._isEventDeferred(event)) {
-      this._deferredQueue.push(event);
-    } else {
-      this._onDidUnhandledEvent.fire(event);
+  private _drainExternalQueue(): void {
+    while (this._externalQueue.length > 0 && !this._disposed && this.readIsIn(this._root, undefined)) {
+      const item = this._externalQueue.shift()!;
+      this._runStep(() => {
+        if (item.kind === 'event') {
+          if (this._processEvent(item.event, true)) {
+            this._stabilizeAutomaticMicrosteps();
+          }
+        } else {
+          this._processDelayedTransitionMacrostep(item.state, item.activationId, item.record);
+        }
+      });
     }
+  }
+
+  private _reportTransition(step: IStatechartStepEvent): void {
+    this._step!.onDidResolve(outcome => {
+      if (outcome === 'committed') {
+        this._onDidTransition.fire(step);
+      }
+    });
+  }
+
+  private _processEvent(event: object, external: boolean): boolean {
+    let changed: boolean;
+    this._currentEvent = event;
+    try {
+      const selected = this._selectEventTransitions(event);
+      if (selected.length === 0) {
+        if (external) {
+          if (this._isEventDeferred(event)) {
+            this._deferredQueue.update(queue => [...queue, event]);
+          } else {
+            this._step!.onDidResolve(outcome => {
+              if (outcome === 'committed') {
+                this._onDidUnhandledEvent.fire(event);
+              }
+            });
+          }
+        }
+        return false;
+      }
+      changed = this._executeSelectedTransitions(selected, event);
+    } finally {
+      this._currentEvent = null;
+    }
+    if (changed) {
+      this._requeueReleasedDeferredEvents();
+    }
+    return true;
   }
 
   private _processDelayedTransitionMacrostep(
@@ -378,10 +462,10 @@ export class Statechart extends AbstractDisposable {
     activationId: number,
     record: DelayedTransitionRecord,
   ): void {
-    if (!this._activeStates.has(state) || this._activeActivationIds.get(state) !== activationId) {
+    if (this.readActivationId(state, undefined) !== activationId) {
       return;
     }
-    if (record.guard !== undefined && !record.guard(this._callbackContext)) {
+    if (record.guard !== undefined && !record.guard(this._activation(state).context)) {
       return;
     }
     const executable: ExecutableTransition = {
@@ -389,10 +473,8 @@ export class Statechart extends AbstractDisposable {
       target: record.target,
       internal: false,
       kind: record.kind,
-      action:
-        record.action === undefined
-          ? undefined
-          : (ctx: IStatechartContext): void => record.action!(ctx),
+      action: record.action,
+      createData: record.createData,
     };
     const configChanged = this._executeSelectedTransitions([executable], null);
     if (configChanged) {
@@ -403,7 +485,7 @@ export class Statechart extends AbstractDisposable {
 
   private _stabilizeAutomaticMicrosteps(): void {
     let steps = 0;
-    while (this._started && !this._disposed) {
+    while (!this._disposed && this.readIsIn(this._root, undefined)) {
       if (++steps > MAX_MICROSTEPS_PER_MACROSTEP) {
         throw new Error(
           `Statechart exceeded ${MAX_MICROSTEPS_PER_MACROSTEP} microsteps in a single macrostep (likely an unguarded eventless loop).`,
@@ -412,7 +494,7 @@ export class Statechart extends AbstractDisposable {
 
       if (this._pendingCompletions.length > 0) {
         const completedParent = this._pendingCompletions.shift()!;
-        if (this._activeStates.has(completedParent) && this._isParentCompleted(completedParent)) {
+        if (this.readIsIn(completedParent, undefined) && this._isParentCompleted(completedParent)) {
           const completionTransition = this._findEnabledTriggerTransitionOnNode(
             completedParent,
             'completion',
@@ -438,14 +520,7 @@ export class Statechart extends AbstractDisposable {
       }
 
       if (this._internalQueue.length > 0) {
-        const internalEvent = this._internalQueue.shift()!;
-        const internalSelected = this._selectEventTransitions(internalEvent);
-        if (internalSelected.length > 0) {
-          const changed = this._executeSelectedTransitions(internalSelected, internalEvent);
-          if (changed) {
-            this._requeueReleasedDeferredEvents();
-          }
-        }
+        this._processEvent(this._internalQueue.shift()!, false);
         continue;
       }
 
@@ -454,7 +529,7 @@ export class Statechart extends AbstractDisposable {
   }
 
   private _selectEventTransitions(event: object): ExecutableTransition[] {
-    const atomics = this.getActiveAtomicStates();
+    const atomics = this._getStepSources();
     const candidates: TransitionRecord[] = [];
     const seen = new Set<TransitionRecord>();
 
@@ -478,7 +553,7 @@ export class Statechart extends AbstractDisposable {
   }
 
   private _selectTriggerTransitions(trigger: 'eventless'): ExecutableTransition[] {
-    const atomics = this.getActiveAtomicStates();
+    const atomics = this._getStepSources();
     const candidates: TransitionRecord[] = [];
     const seen = new Set<TransitionRecord>();
 
@@ -514,7 +589,7 @@ export class Statechart extends AbstractDisposable {
       if (!(event instanceof record.eventType)) {
         continue;
       }
-      if (record.guard !== undefined && !record.guard(this._callbackContext, event)) {
+      if (record.guard !== undefined && !record.guard(this._activation(node).context, event)) {
         continue;
       }
       return record;
@@ -532,7 +607,7 @@ export class Statechart extends AbstractDisposable {
       if (record.trigger !== trigger) {
         continue;
       }
-      if (record.guard !== undefined && !record.guard(this._callbackContext, {})) {
+      if (record.guard !== undefined && !record.guard(this._activation(node).context, {})) {
         continue;
       }
       return record;
@@ -541,15 +616,16 @@ export class Statechart extends AbstractDisposable {
   }
 
   private _isEventDeferred(event: object): boolean {
-    const atomics = this.getActiveAtomicStates();
+    const atomics = this._getStepSources();
     for (let i = 0; i < atomics.length; i++) {
       const path = this._descriptors.get(atomics[i]!)!.path;
       for (let d = path.length - 1; d >= 0; d--) {
-        const rules = path[d]!._getDeferredEvents();
+        const node = path[d]!;
+        const rules = node._getDeferredEvents();
         for (let r = 0; r < rules.length; r++) {
           const rule = rules[r]!;
           if (event instanceof rule.eventType) {
-            if (rule.guard === undefined || rule.guard(this._callbackContext, event)) {
+            if (rule.guard === undefined || rule.guard(this._activation(node).context, event)) {
               return true;
             }
           }
@@ -560,21 +636,28 @@ export class Statechart extends AbstractDisposable {
   }
 
   private _requeueReleasedDeferredEvents(): void {
-    if (this._deferredQueue.length === 0) {
+    const queue = this._deferredQueue.read(undefined);
+    if (queue.length === 0) {
       return;
     }
     const released: ExternalQueueItem[] = [];
-    let writeIdx = 0;
-    for (let i = 0; i < this._deferredQueue.length; i++) {
-      const deferredEvent = this._deferredQueue[i]!;
-      if (this._isEventDeferred(deferredEvent)) {
-        this._deferredQueue[writeIdx++] = deferredEvent;
+    const retained: object[] = [];
+    for (const deferredEvent of queue) {
+      this._currentEvent = deferredEvent;
+      let deferred: boolean;
+      try {
+        deferred = this._isEventDeferred(deferredEvent);
+      } finally {
+        this._currentEvent = null;
+      }
+      if (deferred) {
+        retained.push(deferredEvent);
       } else {
         released.push({ kind: 'event', event: deferredEvent });
       }
     }
-    this._deferredQueue.length = writeIdx;
     if (released.length > 0) {
+      this._deferredQueue.set(retained);
       this._externalQueue.unshift(...released);
     }
   }
@@ -648,7 +731,8 @@ export class Statechart extends AbstractDisposable {
     if (allInternal) {
       const actionArg = event ?? {};
       for (let i = 0; i < transitions.length; i++) {
-        transitions[i]!.action?.(this._callbackContext, actionArg);
+        const transition = transitions[i]!;
+        transition.action?.(this._activation(transition.source).context, actionArg);
       }
       return false;
     }
@@ -669,16 +753,11 @@ export class Statechart extends AbstractDisposable {
 
     const entryPlan = this._computeCombinedEntryPlan(transitions, combinedExitSet);
 
-    this._exitStates(orderedExits);
+    const data = this._prepareEntryData(entryPlan.statesToEnter, transitions, event);
+    this._exitStatesAndRunActions(orderedExits, transitions, event);
+    this._enterStates(entryPlan.statesToEnter, entryPlan, data);
 
-    const actionArg = event ?? {};
-    for (let i = 0; i < transitions.length; i++) {
-      transitions[i]!.action?.(this._callbackContext, actionArg);
-    }
-
-    this._enterStates(entryPlan.statesToEnter, entryPlan);
-
-    this._onDidTransition.fire({
+    this._reportTransition({
       event,
       exited: orderedExits,
       entered: entryPlan.statesToEnter,
@@ -732,7 +811,7 @@ export class Statechart extends AbstractDisposable {
     };
 
     const staysActive = (s: AbstractStateNode): boolean =>
-      this._activeStates.has(s) && !willExitSet.has(s);
+      this.readIsIn(s, undefined) && !willExitSet.has(s);
 
     for (let i = 0; i < transitions.length; i++) {
       const t = transitions[i]!;
@@ -764,12 +843,12 @@ export class Statechart extends AbstractDisposable {
     plan: EntryPlan,
   ): void {
     const owner = history.getOwner()!;
-    if (!this._activeStates.has(owner) || !planSet.has(owner)) {
+    if (!this.readIsIn(owner, undefined) || !planSet.has(owner)) {
       planSet.add(owner);
     }
 
     if (history.getKind() === 'shallow') {
-      const recordedChild = this._shallowHistory.get(owner);
+      const recordedChild = this._history.get(owner)!.read(undefined)?.child;
       if (recordedChild !== undefined) {
         this._addDescendantStatesToEnter(recordedChild, planSet, plan);
       } else {
@@ -783,8 +862,8 @@ export class Statechart extends AbstractDisposable {
       return;
     }
 
-    const recordedDeep = this._deepHistory.get(owner);
-    if (recordedDeep !== undefined && recordedDeep.size > 0) {
+    const recordedDeep = this._history.get(owner)!.read(undefined)?.leaves;
+    if (recordedDeep !== undefined && recordedDeep.length > 0) {
       const ownerDepth = this._descriptors.get(owner)!.depth;
       for (const atomicLeaf of recordedDeep) {
         const path = this._descriptors.get(atomicLeaf)!.path;
@@ -874,86 +953,144 @@ export class Statechart extends AbstractDisposable {
   }
 
   private _captureHistoryBeforeExit(exitingNodes: readonly AbstractStateNode[]): void {
-    for (let i = 0; i < exitingNodes.length; i++) {
-      const node = exitingNodes[i]!;
-      if (node instanceof CompoundState && node.getHistoryStates().length > 0) {
-        const children = node.getChildren();
-        for (let c = 0; c < children.length; c++) {
-          const child = children[c]!;
-          if (this._activeStates.has(child)) {
-            this._shallowHistory.set(node, child);
-            break;
-          }
-        }
-
-        const deepAtomics = new Set<AbstractStateNode>();
-        const atomics = this.getActiveAtomicStates();
-        for (let a = 0; a < atomics.length; a++) {
-          const atomic = atomics[a]!;
-          if (this._isProperDescendant(atomic, node)) {
-            deepAtomics.add(atomic);
-          }
-        }
-        if (deepAtomics.size > 0) {
-          this._deepHistory.set(node, deepAtomics);
-        }
-      }
-    }
-  }
-
-  private _exitStates(orderedExits: readonly AbstractStateNode[]): void {
-    if (orderedExits.length === 0) {
-      return;
-    }
-    this._activeAtomicCache = null;
-    for (let i = 0; i < orderedExits.length; i++) {
-      const state = orderedExits[i]!;
-      if (!this._activeStates.has(state)) {
+    for (const node of exitingNodes) {
+      if (!(node instanceof CompoundState)) {
         continue;
       }
-      state._invokeExit(this._callbackContext);
-
-      const store = this._activationStores.get(state);
-      if (store !== undefined) {
-        this._activationStores.delete(state);
-        store.dispose();
+      const history = this._history.get(node);
+      if (history !== undefined) {
+        const child = this.readActiveChild(node, undefined);
+        if (child !== null) {
+          const leaves = this.readActiveAtomicStates(undefined)
+            .filter(leaf => this._isProperDescendant(leaf, node));
+          history.set({ child, leaves });
+        }
       }
-      this._activeActivationIds.delete(state);
-      this._activeStates.delete(state);
-
-      const signal = this._reactiveActiveFlags.get(state);
-      if (signal !== undefined) {
-        signal.set(false);
-      }
-
-      this._onDidExitState.fire(state);
     }
   }
 
-  private _enterStates(orderedEntries: readonly AbstractStateNode[], plan: EntryPlan): void {
+  private _exitStatesAndRunActions(
+    orderedExits: readonly AbstractStateNode[],
+    transitions: readonly ExecutableTransition[],
+    event: object | null,
+  ): void {
+    // Actions need their original sources even after the activation ids have been cleared.
+    const sources = transitions.map(t => this._activation(t.source).context);
+    this._stepSources = undefined;
+    for (const state of orderedExits) {
+      const id = this.readActivationId(state, undefined)!;
+      const activation = this._activations.get(id)!;
+      state._invokeExit(activation.context);
+      this._descriptor(state).activationId.set(null);
+      this._step!.onDidResolve(outcome => {
+        if (this._disposed) {
+          this._descriptor(state).activationId.set(null);
+        } else if (outcome === 'committed') {
+          this._releaseActivation(id);
+          this._onDidExitState.fire(state);
+        } else if (activation.elapsed !== undefined) {
+          // Timers may expire while this exit is tentative. Replay them only if the
+          // original activation survives, and never re-enter the chart during abort.
+          for (const record of activation.elapsed) {
+            this._scheduleTimer(state, id, record, 0, activation.store);
+          }
+          activation.elapsed = undefined;
+        }
+      });
+    }
+    for (let i = 0; i < transitions.length; i++) {
+      transitions[i]!.action?.(sources[i]!, event ?? {});
+    }
+  }
+
+  private _releaseActivation(id: number): void {
+    const activation = this._activations.get(id)!;
+    this._activations.delete(id);
+    activation.data = undefined;
+    activation.store.dispose();
+  }
+
+  private _prepareEntryData(
+    entries: readonly AbstractStateNode[],
+    transitions: readonly ExecutableTransition[],
+    event: object | null,
+  ): ReadonlyMap<AbstractStateNode, unknown> | undefined {
+    if (this._dataStates.size === 0) {
+      return undefined;
+    }
+    const data = new Map<AbstractStateNode, unknown>();
+    for (const transition of transitions) {
+      if (transition.createData !== undefined && transition.target instanceof AbstractStateNode) {
+        const source = this._activation(transition.source);
+        data.set(transition.target, transition.createData(source.context, event ?? {}));
+      }
+    }
+    for (const state of entries) {
+      if (!this._dataStates.has(state)) {
+        continue;
+      }
+      if (!data.has(state)) {
+        const factory = state._getDefaultDataFactory();
+        if (factory === undefined) {
+          throw new StatechartValidationError(
+            `Implicit entry into '${state.getId()}' requires createDefaultData.`,
+          );
+        }
+        data.set(state, factory(this._callbackContext));
+      }
+      if (data.get(state) === undefined) {
+        throw new StatechartValidationError(
+          `The data factory for '${state.getId()}' returned undefined.`,
+        );
+      }
+    }
+    return data;
+  }
+
+  private _enterStates(
+    orderedEntries: readonly AbstractStateNode[],
+    plan: EntryPlan,
+    data: ReadonlyMap<AbstractStateNode, unknown> | undefined,
+  ): void {
     if (orderedEntries.length === 0) {
       return;
     }
-    this._activeAtomicCache = null;
+    this._stepSources = undefined;
     for (let i = 0; i < orderedEntries.length; i++) {
       const state = orderedEntries[i]!;
-      this._activeStates.add(state);
       const activationId = this._nextActivationId++;
-      this._activeActivationIds.set(state, activationId);
-
       const store = new DisposableStore();
-      this._activationStores.set(state, store);
+      const activation: StateActivation = {
+        store,
+        data: data?.get(state),
+        context: {
+          ...this._callbackContext,
+          getData: () => {
+            if (activation.data === undefined) {
+              throw new StatechartValidationError(
+                `No activation data for '${state.getId()}'. Check its factory and callback lifetime.`,
+              );
+            }
+            return activation.data;
+          },
+          getEvent: () => this._currentEvent,
+        },
+      };
+      this._activations.set(activationId, activation);
+      this._descriptor(state).activationId.set(activationId);
+      this._step!.onDidResolve(outcome => {
+        if (this._disposed) {
+          return;
+        }
+        if (outcome === 'aborted') {
+          this._releaseActivation(activationId);
+        } else {
+          this._onDidEnterState.fire(state);
+        }
+      });
 
-      const signal = this._reactiveActiveFlags.get(state);
-      if (signal !== undefined) {
-        signal.set(true);
-      }
-
-      const enterCtx: IStateEnterContext = {
-        getIncrementalContext: this._callbackContext.getIncrementalContext,
-        isIn: this._callbackContext.isIn,
-        raise: this._callbackContext.raise,
-        send: this._callbackContext.send,
+      const enterCtx: IStateEnterContext<unknown> = {
+        ...activation.context,
         register: <T extends IDisposable>(disposable: T): T => store.add(disposable),
       };
 
@@ -972,8 +1109,6 @@ export class Statechart extends AbstractDisposable {
         }
       }
 
-      this._onDidEnterState.fire(state);
-
       if (state instanceof FinalState) {
         this._recordFinalStateEntry(state);
       }
@@ -988,37 +1123,40 @@ export class Statechart extends AbstractDisposable {
     const delayedList = state._getDelayedTransitions();
     for (let i = 0; i < delayedList.length; i++) {
       const record = delayedList[i]!;
-      const rawDelay =
-        typeof record.delayMs === 'function'
-          ? record.delayMs(this._callbackContext)
-          : record.delayMs;
+      const rawDelay = record.getDelayMs(this._activation(state).context);
       if (!Number.isFinite(rawDelay) || rawDelay < 0) {
         throw new StatechartValidationError(
           `Delayed transition on state '${state.getId()}' computed invalid delayMs: ${rawDelay}.`,
         );
       }
-      const timerDisposable = this._timerScheduler.schedule(rawDelay, () => {
-        if (this._disposed || !this._started) {
-          return;
-        }
-        if (this._activeActivationIds.get(state) !== activationId) {
-          return;
-        }
-        this._externalQueue.push({
-          kind: 'delayed',
-          state,
-          activationId,
-          record,
-        });
-        if (!this._inMacrostep) {
-          this._drainExternalQueue();
-        }
-      });
-      store.add(timerDisposable);
+      this._scheduleTimer(state, activationId, record, rawDelay, store);
     }
   }
 
-  private _recordFinalStateEntry(finalState: FinalState): void {
+  private _scheduleTimer(
+    state: AbstractStateNode,
+    activationId: number,
+    record: DelayedTransitionRecord,
+    delayMs: number,
+    store: DisposableStore,
+  ): void {
+    store.add(this._timerScheduler.schedule(delayMs, () => {
+      const activation = this._activations.get(activationId);
+      if (this._disposed || activation === undefined) {
+        return;
+      }
+      if (this.readActivationId(state, undefined) !== activationId) {
+        (activation.elapsed ??= []).push(record);
+        return;
+      }
+      this._externalQueue.push({ kind: 'delayed', state, activationId, record });
+      if (this._step === null) {
+        this._drainExternalQueue();
+      }
+    }));
+  }
+
+  private _recordFinalStateEntry(finalState: FinalState<unknown>): void {
     const parent = finalState.getParent();
     if (!(parent instanceof CompoundState)) {
       return;
@@ -1036,14 +1174,14 @@ export class Statechart extends AbstractDisposable {
   }
 
   private _isParentCompleted(parent: AbstractParentStateNode): boolean {
-    if (!this._activeStates.has(parent)) {
+    if (!this.readIsIn(parent, undefined)) {
       return false;
     }
     if (parent instanceof CompoundState) {
       const children = parent.getChildren();
       for (let i = 0; i < children.length; i++) {
         const child = children[i]!;
-        if (this._activeStates.has(child)) {
+        if (this.readIsIn(child, undefined)) {
           return child instanceof FinalState;
         }
       }
@@ -1069,7 +1207,7 @@ export class Statechart extends AbstractDisposable {
       );
     }
 
-    const historyOwners = new Map<HistoryState, CompoundState>();
+    const historyOwners = new Map<HistoryState, CompoundState<unknown>>();
 
     const visit = (node: AbstractStateNode, path: readonly AbstractStateNode[]): void => {
       if (this._descriptors.has(node)) {
@@ -1081,11 +1219,18 @@ export class Statechart extends AbstractDisposable {
       const isAtomic = node instanceof AtomicState || node instanceof FinalState;
       const docOrder = this._allNodesByDocOrder.length;
       this._allNodesByDocOrder.push(node);
+      const activationId = new WritableValue<number | null>(this._context, null, {
+        name: `Statechart.activationId(${node.getId()})`,
+      });
       this._descriptors.set(node, {
+        activationId,
+        active: new ComputedValue(this._context, reader => activationId.read(reader) !== null, {
+          name: `Statechart.active(${node.getId()})`,
+        }),
         node,
         docOrder,
         depth: path.length - 1,
-        path,
+        path: Object.freeze(path),
         isAtomic,
       });
 
@@ -1118,6 +1263,11 @@ export class Statechart extends AbstractDisposable {
         }
 
         const histories = node.getHistoryStates();
+        if (histories.length > 0) {
+          this._history.set(node, new WritableValue<HistorySnapshot | null>(this._context, null, {
+            name: `Statechart.history(${node.getId()})`,
+          }));
+        }
         for (let h = 0; h < histories.length; h++) {
           const hist = histories[h]!;
           historyOwners.set(hist, node);
@@ -1170,16 +1320,26 @@ export class Statechart extends AbstractDisposable {
 
     for (let i = 0; i < this._allNodesByDocOrder.length; i++) {
       const node = this._allNodesByDocOrder[i]!;
+      if (node._getDefaultDataFactory() !== undefined) {
+        this._dataStates.add(node);
+      }
       const transitions = node._getTransitions();
       for (let t = 0; t < transitions.length; t++) {
         const tr = transitions[t]!;
         if (!tr.internal && tr.target !== null) {
           this._validateTransitionTarget(node, tr.target, historyOwners);
+          if (tr.createData !== undefined && tr.target instanceof AbstractStateNode) {
+            this._dataStates.add(tr.target);
+          }
         }
       }
       const delayed = node._getDelayedTransitions();
       for (let d = 0; d < delayed.length; d++) {
-        this._validateTransitionTarget(node, delayed[d]!.target, historyOwners);
+        const record = delayed[d]!;
+        this._validateTransitionTarget(node, record.target, historyOwners);
+        if (record.createData !== undefined && record.target instanceof AbstractStateNode) {
+          this._dataStates.add(record.target);
+        }
       }
     }
   }
@@ -1187,7 +1347,7 @@ export class Statechart extends AbstractDisposable {
   private _validateTransitionTarget(
     source: AbstractStateNode,
     target: TransitionTarget,
-    historyOwners: ReadonlyMap<HistoryState, CompoundState>,
+    historyOwners: ReadonlyMap<HistoryState, CompoundState<unknown>>,
   ): void {
     let targetNode: AbstractStateNode;
     if (target instanceof HistoryState) {
@@ -1262,7 +1422,7 @@ export class Statechart extends AbstractDisposable {
   }
 
   private _collectActiveSubtree(root: AbstractStateNode, out: Set<AbstractStateNode>): void {
-    if (!this._activeStates.has(root)) {
+    if (!this.readIsIn(root, undefined)) {
       return;
     }
     out.add(root);
@@ -1330,12 +1490,46 @@ export class Statechart extends AbstractDisposable {
     return arr;
   }
 
-  private _assertKnownState(state: AbstractStateNode): void {
-    if (!this._descriptors.has(state)) {
+  private _getStepSources(): readonly AbstractStateNode[] {
+    this._stepSources ??= this._collectActiveLeaves(undefined);
+    return this._stepSources;
+  }
+
+  private _findActiveChild(
+    state: CompoundState<unknown>,
+    reader: IReader | undefined,
+  ): AbstractStateNode | null {
+    return state.getChildren().find(child => this.readIsIn(child, reader)) ?? null;
+  }
+
+  private _collectConfiguration(reader: IReader | undefined): ReadonlySet<AbstractStateNode> {
+    return new Set(this._allNodesByDocOrder.filter(state => this.readIsIn(state, reader)));
+  }
+
+  private _collectPaths(reader: IReader | undefined): readonly (readonly AbstractStateNode[])[] {
+    return Object.freeze(this.readActiveAtomicStates(reader).map(node => this._descriptor(node).path));
+  }
+
+  private _collectActiveLeaves(reader: IReader | undefined): readonly AbstractStateNode[] {
+    return Object.freeze(this._leafStates.filter(state => this.readIsIn(state, reader)));
+  }
+
+  private _descriptor(state: AbstractStateNode): StateDescriptor {
+    const descriptor = this._descriptors.get(state);
+    if (descriptor === undefined) {
       throw new StatechartValidationError(
         `State '${state.getId()}' does not belong to this statechart.`,
       );
     }
+    return descriptor;
+  }
+
+  private _activation(state: AbstractStateNode): StateActivation {
+    const id = this.readActivationId(state, undefined);
+    if (id === null) {
+      throw new Error(`State '${state.getId()}' is inactive.`);
+    }
+    return this._activations.get(id)!;
   }
 
   private _assertNotDisposed(): void {

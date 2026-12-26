@@ -36,7 +36,7 @@ describe('IncrementalContext integration and structural validation', () => {
     dragging
       .addInternalTransition(MoveDragEvent, {
         action: (_ctx, ev) => {
-          positionX.set(positionX.get() + ev.dx);
+          positionX.set(positionX.read(undefined) + ev.dx);
         },
       })
       .addTransition(EndDragEvent, idle);
@@ -72,13 +72,13 @@ describe('IncrementalContext integration and structural validation', () => {
     for (let i = 0; i < 50; i++) {
       chart.send(new MoveDragEvent(2));
     }
-    expect(positionX.get()).toBe(110);
+    expect(positionX.read(undefined)).toBe(110);
     expect(isDraggingEvalCount).toBe(2);
     expect(snapshots).toHaveLength(50);
 
     chart.send(new EndDragEvent());
     expect(isDraggingEvalCount).toBe(3);
-    expect(isDraggingLabel.get()).toBe('inactive');
+    expect(isDraggingLabel.read(undefined)).toBe('inactive');
 
     autorun.dispose();
     chart.dispose();

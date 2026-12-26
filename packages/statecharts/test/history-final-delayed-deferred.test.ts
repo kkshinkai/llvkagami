@@ -63,28 +63,28 @@ describe('History states, Final completion, Delayed transitions, and Deferred ev
     // Unvisited shallow history uses defaultTarget + defaultAction
     chart.send(new ResumeShallowEvent());
     expect(defaultHistoryFired).toBe(1);
-    expect(chart.getActiveAtomicStates()).toEqual([sub1]);
+    expect(chart.readActiveAtomicStates(undefined)).toEqual([sub1]);
 
     // Advance to sub2, pause, resume shallow -> enters phaseA's initial (sub1), NOT sub2!
     chart.send(new NextEvent());
-    expect(chart.getActiveAtomicStates()).toEqual([sub2]);
+    expect(chart.readActiveAtomicStates(undefined)).toEqual([sub2]);
     chart.send(new PauseEvent());
     chart.send(new ResumeShallowEvent());
     expect(defaultHistoryFired).toBe(1);
-    expect(chart.getActiveAtomicStates()).toEqual([sub1]);
+    expect(chart.readActiveAtomicStates(undefined)).toEqual([sub1]);
 
     // Advance into phaseBParallel with (p1b, p2b), pause, resume deep -> restores exact (p1b, p2b)!
     chart.send(new NextEvent());
     chart.send(new NextEvent());
     chart.send(new FinishRegionAEvent());
     chart.send(new FinishRegionBEvent());
-    expect(chart.getActiveAtomicStates()).toEqual([p1b, p2b]);
+    expect(chart.readActiveAtomicStates(undefined)).toEqual([p1b, p2b]);
 
     chart.send(new PauseEvent());
-    expect(chart.getActiveAtomicStates()).toEqual([standby]);
+    expect(chart.readActiveAtomicStates(undefined)).toEqual([standby]);
 
     chart.send(new ResumeDeepEvent());
-    expect(chart.getActiveAtomicStates()).toEqual([p1b, p2b]);
+    expect(chart.readActiveAtomicStates(undefined)).toEqual([p1b, p2b]);
 
     chart.dispose();
   });
@@ -124,13 +124,13 @@ describe('History states, Final completion, Delayed transitions, and Deferred ev
     chart.start();
 
     chart.send(new FinishRegionAEvent());
-    expect(chart.isIn(r1Done)).toBe(true);
-    expect(chart.isIn(r2Working)).toBe(true);
-    expect(chart.isIn(finishedScreen)).toBe(false);
+    expect(chart.readIsIn(r1Done, undefined)).toBe(true);
+    expect(chart.readIsIn(r2Working, undefined)).toBe(true);
+    expect(chart.readIsIn(finishedScreen, undefined)).toBe(false);
 
     // Completing second region completes ParallelState -> validating -> eventless -> allComplete -> workflow completion -> finishedScreen!
     chart.send(new FinishRegionBEvent());
-    expect(chart.isIn(finishedScreen)).toBe(true);
+    expect(chart.readIsIn(finishedScreen, undefined)).toBe(true);
 
     chart.dispose();
   });
@@ -156,25 +156,25 @@ describe('History states, Final completion, Delayed transitions, and Deferred ev
     chart.start();
 
     chart.send(new NextEvent());
-    expect(chart.isIn(hovering)).toBe(true);
+    expect(chart.readIsIn(hovering, undefined)).toBe(true);
     expect(scheduler.getPendingCount()).toBe(1);
 
     // Advance 300ms then exit early -> timer must be cancelled and never fire at 500ms!
     scheduler.advanceBy(300);
-    expect(chart.isIn(hovering)).toBe(true);
+    expect(chart.readIsIn(hovering, undefined)).toBe(true);
     chart.send(new PauseEvent());
-    expect(chart.isIn(idle)).toBe(true);
+    expect(chart.readIsIn(idle, undefined)).toBe(true);
     expect(scheduler.getPendingCount()).toBe(0);
 
     scheduler.advanceBy(1000);
-    expect(chart.isIn(idle)).toBe(true);
+    expect(chart.readIsIn(idle, undefined)).toBe(true);
 
     // Enter hovering again and wait full 500ms -> transitions to tooltipVisible
     chart.send(new NextEvent());
     scheduler.advanceBy(499);
-    expect(chart.isIn(hovering)).toBe(true);
+    expect(chart.readIsIn(hovering, undefined)).toBe(true);
     scheduler.advanceBy(1);
-    expect(chart.isIn(tooltipVisible)).toBe(true);
+    expect(chart.readIsIn(tooltipVisible, undefined)).toBe(true);
 
     chart.dispose();
   });
@@ -217,7 +217,7 @@ describe('History states, Final completion, Delayed transitions, and Deferred ev
 
     // Transitioning to ready automatically releases deferred events in exact FIFO order [1, 2]!
     chart.send(new LoadCompletedEvent());
-    expect(chart.isIn(ready)).toBe(true);
+    expect(chart.readIsIn(ready, undefined)).toBe(true);
     expect(savedSeq).toEqual([1, 2]);
     expect(unhandled).toHaveLength(0);
 

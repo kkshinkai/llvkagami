@@ -1,4 +1,4 @@
-import type { IncrementalContext } from '@llvkagami/incremental-value';
+import type { IncrementalContext, IReader } from '@llvkagami/incremental-value';
 import type { IDisposable } from '@llvkagami/lifecycle';
 import type { AbstractStateNode, CompoundState, HistoryState, ParallelState } from './state-nodes.js';
 
@@ -12,7 +12,7 @@ export type EventConstructor<E extends object = object> = abstract new (...args:
  * Structural target of a state transition: either a concrete state node or a {@link HistoryState}
  * pseudo-state belonging to a {@link CompoundState}.
  */
-export type TransitionTarget = AbstractStateNode | HistoryState;
+export type TransitionTarget<TData = unknown> = AbstractStateNode<TData> | HistoryState;
 
 /**
  * UML / SCXML transition semantics when transitioning between ancestor and descendant states.
@@ -58,9 +58,9 @@ export interface IStatechartContext {
   getIncrementalContext(): IncrementalContext;
 
   /**
-   * Returns `true` if `state` is currently active in the statechart configuration.
+   * Reads whether `state` is active. Pass `undefined` for an untracked guard or action.
    */
-  isIn(state: AbstractStateNode): boolean;
+  readIsIn(state: AbstractStateNode, reader: IReader | undefined): boolean;
 
   /**
    * Enqueues an internal event to be broadcast across all active orthogonal regions in the next
@@ -76,93 +76,120 @@ export interface IStatechartContext {
 }
 
 /**
- * Extended execution context passed to state entry hooks, providing automatic per-activation
- * {@link IDisposable} registration tied to the state's active lifetime.
+ * Context for a single activation of a state. Use it synchronously in the callback receiving
+ * it. A state node can belong to several interpreters and can be entered many times.
+ *
+ * @example
+ * ```ts
+ * dragging.addInternalTransition(PointerMoveEvent, {
+ *   action: (ctx, move) => ctx.getData().move(move),
+ * });
+ * ```
  */
-export interface IStateEnterContext extends IStatechartContext {
+export interface IStateContext<TData = void> extends IStatechartContext {
   /**
-   * Registers `disposable` with the current state activation. It will be disposed automatically
-   * immediately after the state's exit hook runs when the state exits (or when the statechart is
-   * stopped or disposed).
+   * Returns this activation's data. Guards, factories and actions see the source data.
+   * Entry and exit hooks see their own state's data. Use this only on a state with a
+   * data factory and only during the callback. The interpreter never clones the result.
+   * Store values that need transactional rollback in WritableValue cells belonging to
+   * this chart's IncrementalContext. Ordinary object mutations remain application-owned.
+   */
+  getData(): TData;
+
+  /**
+   * Returns the event being handled, including a raised or replayed event. Returns `null`
+   * for start, stop, delayed, completion and eventless steps. A later step never inherits
+   * the event that originally entered the state.
+   */
+  getEvent(): object | null;
+}
+
+/**
+ * Entry context with resource ownership scoped to the current activation.
+ */
+export interface IStateEnterContext<TData = void> extends IStateContext<TData> {
+  /**
+   * Registers a resource for this activation. An aborted entry releases it. A provisional
+   * exit retains it until commit so rollback can restore the same session. Successful
+   * cleanup runs before queued reactions. Stop follows the same rules. Disposing the
+   * chart permanently releases all of its resources.
+   *
+   * Register a disposable data object only if this activation owns it. Never register
+   * a shared editor model or a resource borrowed from another activation.
    */
   register<T extends IDisposable>(disposable: T): T;
 }
 
 /**
- * Optional lifecycle callbacks for state nodes that do not require a dedicated subclass.
+ * Optional state hooks. A node is a reusable definition. Keep gesture-specific data in
+ * {@link IStateContext.getData} and long-lived dependencies on the node.
  */
-export interface StateNodeOptions {
+export interface StateNodeOptions<TData = void> {
   /**
-   * Invoked each time the state is entered. Disposables registered on `ctx` are automatically
-   * cleaned up when this activation exits.
+   * Rebuilds data for implicit entry, such as an initial child, a parallel region, an
+   * ancestor of a target, or a state restored from history. History records the active
+   * configuration only. Provide this factory when those paths can reach a data state.
+   * Direct transitions use their own `createData` instead.
+   *
+   * @example
+   * ```ts
+   * const editing = new AtomicState<EditSession>('editing', {
+   *   createDefaultData: () => new EditSession(document),
+   * });
+   * ```
    */
-  readonly onEnter?: (ctx: IStateEnterContext) => void;
-
-  /**
-   * Invoked each time the state is exited, immediately before its activation disposables are
-   * disposed.
-   */
-  readonly onExit?: (ctx: IStatechartContext) => void;
+  readonly createDefaultData?: (ctx: IStatechartContext) => TData;
+  /** Invoked once per activation, after the transition action. */
+  readonly onEnter?: (ctx: IStateEnterContext<TData>) => void;
+  /** Invoked before this activation's registered resources are disposed. */
+  readonly onExit?: (ctx: IStateContext<TData>) => void;
 }
+
+/**
+ * A transition into a data state must supply its data. A transition into a plain state
+ * or history pseudo-state cannot supply data.
+ */
+type DataFactory<TTarget, TArgs extends unknown[]> = [TTarget] extends [void]
+  ? { readonly createData?: never }
+  : {
+      /**
+       * Build a fresh target object from the selected source and event. Runs once after
+       * conflict resolution and before any exit hooks. Keep this side-effect free and
+       * acquire resources in `onEnter`. A preempted transition never calls its factory.
+       */
+      readonly createData: (...args: TArgs) => TTarget;
+    };
 
 /**
  * Options for event-triggered transitions registered via {@link AbstractStateNode.addTransition}.
+ * The event and both data types are inferred from the event class and the two state nodes.
  */
-export interface ITransitionOptions<E extends object> {
-  /**
-   * Predicate evaluated before selecting the transition. When it returns `false`, selection
-   * continues to subsequent transitions on the same state and then bubbles to ancestor states.
-   */
-  readonly guard?: (ctx: IStatechartContext, event: E) => boolean;
-
-  /**
-   * Effect executed after all exited states have run their exit hooks and before any entered
-   * states run their entry hooks.
-   */
-  readonly action?: (ctx: IStatechartContext, event: E) => void;
-
-  /**
-   * Defaults to `'external'`.
-   */
+export type ITransitionOptions<E extends object, TData = void, TTarget = void> = {
+  /** A false guard allows later transitions and ancestor states to handle this event. */
+  readonly guard?: (ctx: IStateContext<TData>, event: E) => boolean;
+  /** Runs after exits and before entries, with the source activation's data. */
+  readonly action?: (ctx: IStateContext<TData>, event: E) => void;
+  /** Defaults to `'external'`. */
   readonly kind?: TransitionKind;
+} & DataFactory<TTarget, [ctx: IStateContext<TData>, event: E]>;
+
+/**
+ * Internal transitions keep the same activation, data and registered resources.
+ */
+export interface IInternalTransitionOptions<E extends object, TData = void> {
+  readonly guard?: (ctx: IStateContext<TData>, event: E) => boolean;
+  readonly action?: (ctx: IStateContext<TData>, event: E) => void;
 }
 
 /**
- * Options for zero-exit/zero-entry internal transitions registered via
- * {@link AbstractStateNode.addInternalTransition}.
+ * Options for eventless, completion, and delayed transitions. Factories run only when
+ * the transition is selected, including for a timer that actually fires.
  */
-export interface IInternalTransitionOptions<E extends object> {
-  /**
-   * Optional predicate evaluated before selecting the internal transition.
-   */
-  readonly guard?: (ctx: IStatechartContext, event: E) => boolean;
-
-  /**
-   * Effect executed in place without exiting or re-entering any state or churning per-state
-   * disposables.
-   */
-  readonly action?: (ctx: IStatechartContext, event: E) => void;
-}
-
-/**
- * Options for eventless, completion, and delayed transitions.
- */
-export interface IEventlessTransitionOptions {
-  /**
-   * Optional predicate evaluated when checking whether this transition is enabled.
-   */
-  readonly guard?: (ctx: IStatechartContext) => boolean;
-
-  /**
-   * Optional effect executed during the transition between exits and entries.
-   */
-  readonly action?: (ctx: IStatechartContext) => void;
-
-  /**
-   * Defaults to `'external'`.
-   */
+export type IEventlessTransitionOptions<TData = void, TTarget = void> = {
+  readonly guard?: (ctx: IStateContext<TData>) => boolean;
+  readonly action?: (ctx: IStateContext<TData>) => void;
   readonly kind?: TransitionKind;
-}
+} & DataFactory<TTarget, [ctx: IStateContext<TData>]>;
 
 /**
  * Options for constructing a {@link Statechart} interpreter.
@@ -171,11 +198,12 @@ export interface IStatechartOptions {
   /**
    * Root composite or orthogonal state node of the hierarchy.
    */
-  readonly root: CompoundState | ParallelState;
+  readonly root: CompoundState<unknown> | ParallelState<unknown>;
 
   /**
-   * Optional {@link IncrementalContext} used to wrap every macrostep in a transaction and host
-   * reactive {@link Statechart.readIsIn} signals. When omitted, a dedicated context is created.
+   * Use the model's {@link IncrementalContext} to observe model and chart changes in the
+   * same computation and roll them back together. If omitted, the chart creates a context
+   * accessible through {@link Statechart.getIncrementalContext}.
    */
   readonly context?: IncrementalContext;
 

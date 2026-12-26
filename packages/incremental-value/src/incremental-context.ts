@@ -1,3 +1,4 @@
+import { Emitter, type Event } from '@llvkagami/event';
 import { GLOBAL_START_EPOCH } from './constants.js';
 import type {
   GraphChildNode,
@@ -8,7 +9,8 @@ import type {
   RollbackTarget,
 } from './types.js';
 
-type TransactionState = 'active' | 'committed' | 'aborted';
+type TransactionOutcome = 'committed' | 'aborted';
+type TransactionState = 'active' | TransactionOutcome;
 
 const JOINED_TRANSACTION_SCOPE: ITransactionScope = Object.freeze({
   commit(): void {},
@@ -119,6 +121,30 @@ export class Transaction implements ITransactionScope {
 
   private readonly _context: IncrementalContext;
   private _state: TransactionState = 'active';
+  private _resolution: Emitter<TransactionOutcome> | undefined;
+
+  /**
+   * Fires once when this savepoint's final outcome is known. An abort resolves the
+   * savepoint immediately. A nested commit inherits the parent's eventual outcome.
+   * Listeners run once values have settled, before queued reactions execute, and
+   * are then released automatically. This lets owners retire subscriptions first.
+   * Subscribe while the transaction is active.
+   *
+   * @example
+   * ```ts
+   * const tx = context.beginTransaction();
+   * tx.onDidResolve(outcome => {
+   *   if (outcome === 'aborted') temporaryResources.dispose();
+   * });
+   * ```
+   */
+  public readonly onDidResolve: Event<TransactionOutcome> = (listener, thisArgs, disposables) => {
+    if (!this.isActive()) {
+      throw new Error('Transaction has already settled');
+    }
+    this._resolution ??= new Emitter<TransactionOutcome>();
+    return this._resolution.event(listener, thisArgs, disposables);
+  };
 
   private constructor(context: IncrementalContext) {
     this._context = context;
@@ -156,7 +182,7 @@ export class Transaction implements ITransactionScope {
     }
 
     this._state = 'committed';
-    this._settleToParent();
+    this._settleToParent('committed');
   }
 
   /**
@@ -182,7 +208,19 @@ export class Transaction implements ITransactionScope {
       target._restoreValueOnAbort(initialValue);
     });
 
-    this._settleToParent();
+    this._settleToParent('aborted');
+  }
+
+  private _resolve(outcome: TransactionOutcome): void {
+    const emitter = this._resolution;
+    if (emitter !== undefined) {
+      this._resolution = undefined;
+      try {
+        emitter.fire(outcome);
+      } finally {
+        emitter.dispose();
+      }
+    }
   }
 
   /**
@@ -195,10 +233,13 @@ export class Transaction implements ITransactionScope {
     }
   }
 
-  private _settleToParent(): void {
+  private _settleToParent(outcome: TransactionOutcome): void {
     if (this._parent === null) {
       this._context._currentTransaction = null;
-      this._context._flushChanges(this._initialValues.keys());
+      this._context._flushChanges(
+        this._initialValues.keys(),
+        this._resolution === undefined ? undefined : () => this._resolve(outcome)
+      );
       return;
     }
 
@@ -213,16 +254,20 @@ export class Transaction implements ITransactionScope {
       });
     }
     this._context._currentTransaction = this._parent;
+    if (this._resolution !== undefined) {
+      if (outcome === 'committed') {
+        this._parent.onDidResolve(result => this._resolve(result));
+      } else {
+        this._resolve('aborted');
+      }
+    }
   }
 
   private _unwindOverlappingChildren(): void {
-    let cursor = this._context._currentTransaction;
-    while (cursor !== null && cursor !== this) {
-      cursor._state = 'aborted';
-      cursor = cursor._parent;
+    while (this._context._currentTransaction !== this) {
+      this._context._currentTransaction!.abort();
     }
-    this._state = 'aborted';
-    this._context._currentTransaction = this._parent;
+    this.abort();
   }
 }
 
@@ -330,11 +375,15 @@ export class IncrementalContext {
   /**
    * @internal
    */
-  public _flushChanges(targets: Iterable<RollbackTarget>): void {
+  public _flushChanges(
+    targets: Iterable<RollbackTarget>,
+    resolve?: () => void
+  ): void {
     if (this._isReacting) {
       for (const target of targets) {
         target._children.visit(this._visitChild);
       }
+      resolve?.();
       return;
     }
 
@@ -349,6 +398,9 @@ export class IncrementalContext {
         target._children.visit(this._visitChild);
       }
       this._initialReactors = null;
+      // Invalidate computed caches before observers inspect committed values. Old
+      // subscriptions can now detach before any of the queued effects execute.
+      resolve?.();
 
       for (let i = 0, n = reactors.length; i < n; i++) {
         reactors[i]._maybeScheduleEffect();

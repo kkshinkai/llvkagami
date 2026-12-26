@@ -46,7 +46,7 @@ function assertValidConfiguration(
   chart: Statechart,
   root: CompoundState | ParallelState,
 ): void {
-  const active = chart.getActiveConfiguration();
+  const active = chart.readActiveConfiguration(undefined);
   expect(active.has(root)).toBe(true);
 
   for (const state of active) {
@@ -84,7 +84,7 @@ describe('Canvas multi-region interaction model and deterministic statechart fuz
       edgeScrolling,
       {
         action: () => {
-          cameraX.set(cameraX.get() + 10);
+          cameraX.set(cameraX.read(undefined) + 10);
         },
       },
     );
@@ -103,9 +103,9 @@ describe('Canvas multi-region interaction model and deterministic statechart fuz
     selectMarquee
       .addInternalTransition(PointerMoveCanvasEvent, {
         action: (ctx, ev) => {
-          if (ev.nearViewportEdge && !ctx.isIn(edgeScrolling)) {
+          if (ev.nearViewportEdge && !ctx.readIsIn(edgeScrolling, undefined)) {
             ctx.raise(new EdgeScrollStartInternalEvent());
-          } else if (!ev.nearViewportEdge && ctx.isIn(edgeScrolling)) {
+          } else if (!ev.nearViewportEdge && ctx.readIsIn(edgeScrolling, undefined)) {
             ctx.raise(new EdgeScrollStopInternalEvent());
           }
         },
@@ -153,26 +153,26 @@ describe('Canvas multi-region interaction model and deterministic statechart fuz
 
     // Switch to connector tool, hold Spacebar -> tempHandPan, release Spacebar -> restores connectorTool!
     chart.send(new ToolSelectEvent('connector'));
-    expect(chart.isIn(connectorTool)).toBe(true);
+    expect(chart.readIsIn(connectorTool, undefined)).toBe(true);
     chart.send(new SpaceDownEvent());
-    expect(chart.isIn(tempHandPan)).toBe(true);
+    expect(chart.readIsIn(tempHandPan, undefined)).toBe(true);
     chart.send(new SpaceUpEvent());
-    expect(chart.isIn(connectorTool)).toBe(true);
+    expect(chart.readIsIn(connectorTool, undefined)).toBe(true);
 
     // Switch back to selectTool, drag marquee near viewport edge -> triggers 16ms edge-scroll ticks!
     chart.send(new ToolSelectEvent('select'));
     chart.send(new PointerDownCanvasEvent(10, 10));
     chart.send(new PointerMoveCanvasEvent(795, 10, true));
-    expect(chart.isIn(edgeScrolling)).toBe(true);
+    expect(chart.readIsIn(edgeScrolling, undefined)).toBe(true);
 
     timer.advanceBy(48);
-    expect(cameraX.get()).toBe(30);
+    expect(cameraX.read(undefined)).toBe(30);
     assertValidConfiguration(chart, root);
 
     // Releasing pointer exits selectMarquee, which raises EdgeScrollStopInternalEvent in same macrostep!
     chart.send(new PointerUpCanvasEvent());
-    expect(chart.isIn(selectIdle)).toBe(true);
-    expect(chart.isIn(edgeIdle)).toBe(true);
+    expect(chart.readIsIn(selectIdle, undefined)).toBe(true);
+    expect(chart.readIsIn(edgeIdle, undefined)).toBe(true);
     expect(timer.getPendingCount()).toBe(0);
 
     chart.dispose();
@@ -251,7 +251,7 @@ describe('Canvas multi-region interaction model and deterministic statechart fuz
 
       for (let step = 0; step < 80; step++) {
         assertValidConfiguration(chart, root);
-        expect(liveDisposables).toBe(chart.getActiveConfiguration().size);
+        expect(liveDisposables).toBe(chart.readActiveConfiguration(undefined).size);
 
         if (nextRand() < 0.25) {
           scheduler.advanceBy(Math.floor(nextRand() * 35));
@@ -262,10 +262,10 @@ describe('Canvas multi-region interaction model and deterministic statechart fuz
       }
 
       assertValidConfiguration(chart, root);
-      expect(liveDisposables).toBe(chart.getActiveConfiguration().size);
+      expect(liveDisposables).toBe(chart.readActiveConfiguration(undefined).size);
 
       chart.dispose();
-      expect(chart.getActiveConfiguration().size).toBe(0);
+      expect(chart.readActiveConfiguration(undefined).size).toBe(0);
       expect(liveDisposables).toBe(0);
       expect(scheduler.getPendingCount()).toBe(0);
     }

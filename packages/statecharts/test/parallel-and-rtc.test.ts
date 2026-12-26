@@ -65,7 +65,7 @@ describe('Parallel orthogonal regions and Run-to-Completion microsteps/macrostep
     // Tool region branches on orthogonal modifier state when internal DragThresholdCrossed arrives!
     toolIdle
       .addTransition(DragThresholdCrossedEvent, toolPanning, {
-        guard: (ctx) => ctx.isIn(spaceHeld),
+        guard: (ctx) => ctx.readIsIn(spaceHeld, undefined),
         action: () => order.push('enter-pan'),
       })
       .addTransition(DragThresholdCrossedEvent, toolTranslating, {
@@ -82,20 +82,20 @@ describe('Parallel orthogonal regions and Run-to-Completion microsteps/macrostep
     const chart = new Statechart({ root: workspace });
     chart.start();
 
-    expect(chart.getActiveAtomicStates()).toEqual([pointerIdle, spaceReleased, toolIdle]);
+    expect(chart.readActiveAtomicStates(undefined)).toEqual([pointerIdle, spaceReleased, toolIdle]);
 
     // Hold Space, press and move pointer -> both pointerDragging and toolPanning become active in ONE macrostep!
     chart.send(new SpaceDownEvent());
     chart.send(new RawPointerDownEvent());
     chart.send(new RawPointerMoveEvent());
 
-    expect(chart.getActiveAtomicStates()).toEqual([pointerDragging, spaceHeld, toolPanning]);
+    expect(chart.readActiveAtomicStates(undefined)).toEqual([pointerDragging, spaceHeld, toolPanning]);
     expect(order).toEqual(['raise:DragThresholdCrossed', 'enter-pan']);
 
     // Release pointer -> both pointerRegion and toolRegion transition simultaneously in one microstep!
     order.length = 0;
     chart.send(new RawPointerUpEvent());
-    expect(chart.getActiveAtomicStates()).toEqual([pointerIdle, spaceHeld, toolIdle]);
+    expect(chart.readActiveAtomicStates(undefined)).toEqual([pointerIdle, spaceHeld, toolIdle]);
     expect(order).toEqual(['finish-pan']);
 
     chart.dispose();
@@ -137,7 +137,7 @@ describe('Parallel orthogonal regions and Run-to-Completion microsteps/macrostep
       'a2->a3:via-raised',
       'a3->a1:via-external-send',
     ]);
-    expect(chart.isIn(a1)).toBe(true);
+    expect(chart.readIsIn(a1, undefined)).toBe(true);
 
     chart.dispose();
   });
@@ -173,13 +173,13 @@ describe('Parallel orthogonal regions and Run-to-Completion microsteps/macrostep
     // Because r2a is a proper descendant of parallel, r2a preempts parallel->stopped!
     chart.send(new PanicResetEvent());
     expect(absorbedCount).toBe(1);
-    expect(chart.isIn(parallel)).toBe(true);
-    expect(chart.isIn(stopped)).toBe(false);
+    expect(chart.readIsIn(parallel, undefined)).toBe(true);
+    expect(chart.readIsIn(stopped, undefined)).toBe(false);
 
     // Second PanicResetEvent: r2a guard is false, so both regions bubble to parallel->stopped!
     chart.send(new PanicResetEvent());
-    expect(chart.isIn(parallel)).toBe(false);
-    expect(chart.isIn(stopped)).toBe(true);
+    expect(chart.readIsIn(parallel, undefined)).toBe(false);
+    expect(chart.readIsIn(stopped, undefined)).toBe(true);
 
     chart.dispose();
   });
@@ -205,10 +205,10 @@ describe('Parallel orthogonal regions and Run-to-Completion microsteps/macrostep
     chart.start();
 
     chart.send(new RawPointerDownEvent());
-    expect(chart.getActiveAtomicStates()).toEqual([r1b, r2a]);
-    expect(chart.isIn(parallel)).toBe(true);
-    expect(chart.isIn(r1)).toBe(true);
-    expect(chart.isIn(r2)).toBe(true);
+    expect(chart.readActiveAtomicStates(undefined)).toEqual([r1b, r2a]);
+    expect(chart.readIsIn(parallel, undefined)).toBe(true);
+    expect(chart.readIsIn(r1, undefined)).toBe(true);
+    expect(chart.readIsIn(r2, undefined)).toBe(true);
 
     chart.dispose();
   });

@@ -5,6 +5,7 @@ import {
   type IEventlessTransitionOptions,
   type IInternalTransitionOptions,
   type IStatechartContext,
+  type IStateContext,
   type IStateEnterContext,
   type ITransitionOptions,
   type StateNodeOptions,
@@ -12,10 +13,23 @@ import {
   type TransitionTarget,
 } from './types.js';
 
+interface IStateHooks<TData> {
+  onEnter?(ctx: IStateEnterContext<TData>): void;
+  onExit?(ctx: IStateContext<TData>): void;
+}
+
+type TransitionArguments<TTarget, TOptions> = [TTarget] extends [void]
+  ? [options?: TOptions]
+  : [options: TOptions];
+
 /** @internal */
 export type InternalTransitionTrigger = 'event' | 'eventless' | 'completion';
 
-/** @internal */
+/**
+ * The interpreter stores heterogeneous definitions. Each record is dispatched only with
+ * its source activation and, for event transitions, an instance of its event class.
+ * @internal
+ */
 export interface TransitionRecord {
   readonly trigger: InternalTransitionTrigger;
   readonly source: AbstractStateNode;
@@ -23,36 +37,41 @@ export interface TransitionRecord {
   readonly target: TransitionTarget | null;
   readonly internal: boolean;
   readonly kind: TransitionKind;
-  readonly guard: ((ctx: IStatechartContext, event: object) => boolean) | undefined;
-  readonly action: ((ctx: IStatechartContext, event: object) => void) | undefined;
+  guard?(ctx: IStateContext<unknown>, event: object): boolean;
+  action?(ctx: IStateContext<unknown>, event: object): void;
+  createData?(ctx: IStateContext<unknown>, event: object): unknown;
 }
 
 /** @internal */
 export interface DelayedTransitionRecord {
   readonly source: AbstractStateNode;
-  readonly delayMs: number | ((ctx: IStatechartContext) => number);
+  getDelayMs(ctx: IStateContext<unknown>): number;
   readonly target: TransitionTarget;
   readonly kind: TransitionKind;
-  readonly guard: ((ctx: IStatechartContext) => boolean) | undefined;
-  readonly action: ((ctx: IStatechartContext) => void) | undefined;
+  guard?(ctx: IStateContext<unknown>): boolean;
+  action?(ctx: IStateContext<unknown>): void;
+  createData?(ctx: IStateContext<unknown>): unknown;
 }
 
 /** @internal */
 export interface DeferredEventRecord {
   readonly eventType: EventConstructor<object>;
-  readonly guard: ((ctx: IStatechartContext, event: object) => boolean) | undefined;
+  guard?(ctx: IStateContext<unknown>, event: object): boolean;
 }
 
 /**
  * Pseudo-state belonging to a {@link CompoundState} that remembers either its last active direct
  * child (`'shallow'`) or its complete active atomic descendant configuration (`'deep'`) upon exit.
+ * History never retains activation objects or resources. Each restored data state needs
+ * its own `createDefaultData` factory. Use shallow history on a tool container to return
+ * to the tool's initial child when an interrupted gesture should stay cancelled.
  */
 export class HistoryState {
   private readonly _id: string;
   private readonly _kind: HistoryKind;
   private readonly _defaultTarget: AbstractStateNode;
   private readonly _defaultAction: ((ctx: IStatechartContext) => void) | undefined;
-  private _owner: CompoundState | null;
+  private _owner: CompoundState<unknown> | null;
 
   public constructor(
     id: string,
@@ -82,7 +101,7 @@ export class HistoryState {
     return this._defaultTarget;
   }
 
-  public getOwner(): CompoundState | null {
+  public getOwner(): CompoundState<unknown> | null {
     return this._owner;
   }
 
@@ -92,7 +111,7 @@ export class HistoryState {
   }
 
   /** @internal */
-  public _attachOwner(owner: CompoundState): void {
+  public _attachOwner(owner: CompoundState<unknown>): void {
     if (this._owner !== null) {
       throw new StatechartValidationError(
         `HistoryState '${this._id}' is already attached to CompoundState '${this._owner.getId()}'.`,
@@ -110,23 +129,23 @@ export class HistoryState {
  * instantiate {@link AtomicState}, {@link CompoundState}, or {@link ParallelState} directly with
  * {@link StateNodeOptions}.
  */
-export abstract class AbstractStateNode {
+export abstract class AbstractStateNode<TData = unknown> {
   private readonly _id: string;
   private _parent: AbstractParentStateNode | null;
-  private readonly _onEnterCallback: ((ctx: IStateEnterContext) => void) | undefined;
-  private readonly _onExitCallback: ((ctx: IStatechartContext) => void) | undefined;
+  private readonly _createDefaultData: StateNodeOptions<TData>['createDefaultData'];
+  private readonly _hooks: IStateHooks<TData>;
   private readonly _transitions: TransitionRecord[];
   private readonly _delayedTransitions: DelayedTransitionRecord[];
   private readonly _deferredEvents: DeferredEventRecord[];
 
-  public constructor(id: string, options?: StateNodeOptions) {
+  public constructor(id: string, options?: StateNodeOptions<TData>) {
     if (id.length === 0) {
       throw new StatechartValidationError('State id must be non-empty.');
     }
     this._id = id;
     this._parent = null;
-    this._onEnterCallback = options?.onEnter;
-    this._onExitCallback = options?.onExit;
+    this._createDefaultData = options?.createDefaultData;
+    this._hooks = { onEnter: options?.onEnter, onExit: options?.onExit };
     this._transitions = [];
     this._delayedTransitions = [];
     this._deferredEvents = [];
@@ -151,29 +170,38 @@ export abstract class AbstractStateNode {
    *
    * Transitions declared on the same state for matching event classes are evaluated in declaration
    * order. Active descendant states take precedence over ancestor states.
+   * A typed target requires a factory. The source remains active during the factory call.
+   * Exit hooks run before the action and target entry. Registered resources are released
+   * once the exit commits. Use the exit hook for changes that must precede the action.
+   *
+   * @example
+   * ```ts
+   * const pressed = new AtomicState<PressInfo>('pressed');
+   * const dragging = new AtomicState<DragSession>('dragging');
+   * pressed.addTransition(PointerMoveEvent, dragging, {
+   *   guard: (ctx, move) => ctx.getData().canStartDrag(move),
+   *   createData: (ctx, move) => new DragSession(ctx.getData(), move),
+   * });
+   * ```
    */
-  public addTransition<E extends object>(
+  public addTransition<E extends object, TTarget = void>(
     eventType: EventConstructor<E>,
-    target: TransitionTarget,
-    options?: ITransitionOptions<E>,
+    target: TransitionTarget<TTarget>,
+    ...[options]: TransitionArguments<
+      TTarget,
+      ITransitionOptions<NoInfer<E>, TData, NoInfer<TTarget>>
+    >
   ): this {
-    const guard = options?.guard;
-    const action = options?.action;
     this._pushTransition({
       trigger: 'event',
       source: this,
-      eventType: eventType as EventConstructor<object>,
+      eventType,
       target,
       internal: false,
       kind: options?.kind ?? 'external',
-      guard:
-        guard === undefined
-          ? undefined
-          : (ctx: IStatechartContext, event: object): boolean => guard(ctx, event as E),
-      action:
-        action === undefined
-          ? undefined
-          : (ctx: IStatechartContext, event: object): void => action(ctx, event as E),
+      guard: options?.guard,
+      action: options?.action,
+      createData: options?.createData,
     });
     return this;
   }
@@ -186,25 +214,17 @@ export abstract class AbstractStateNode {
    */
   public addInternalTransition<E extends object>(
     eventType: EventConstructor<E>,
-    options: IInternalTransitionOptions<E>,
+    options: IInternalTransitionOptions<NoInfer<E>, TData>,
   ): this {
-    const guard = options.guard;
-    const action = options.action;
     this._pushTransition({
       trigger: 'event',
       source: this,
-      eventType: eventType as EventConstructor<object>,
+      eventType,
       target: null,
       internal: true,
       kind: 'local',
-      guard:
-        guard === undefined
-          ? undefined
-          : (ctx: IStatechartContext, event: object): boolean => guard(ctx, event as E),
-      action:
-        action === undefined
-          ? undefined
-          : (ctx: IStatechartContext, event: object): void => action(ctx, event as E),
+      guard: options.guard,
+      action: options.action,
     });
     return this;
   }
@@ -213,12 +233,13 @@ export abstract class AbstractStateNode {
    * Registers an automatic (`NULL` / eventless) transition evaluated during microstep stabilization
    * whenever this state is active.
    */
-  public addEventlessTransition(
-    target: TransitionTarget,
-    options?: IEventlessTransitionOptions,
+  public addEventlessTransition<TTarget = void>(
+    target: TransitionTarget<TTarget>,
+    ...[options]: TransitionArguments<
+      TTarget,
+      IEventlessTransitionOptions<TData, NoInfer<TTarget>>
+    >
   ): this {
-    const guard = options?.guard;
-    const action = options?.action;
     this._pushTransition({
       trigger: 'eventless',
       source: this,
@@ -226,8 +247,9 @@ export abstract class AbstractStateNode {
       target,
       internal: false,
       kind: options?.kind ?? 'external',
-      guard: guard === undefined ? undefined : (ctx: IStatechartContext): boolean => guard(ctx),
-      action: action === undefined ? undefined : (ctx: IStatechartContext): void => action(ctx),
+      guard: options?.guard,
+      action: options?.action,
+      createData: options?.createData,
     });
     return this;
   }
@@ -236,10 +258,13 @@ export abstract class AbstractStateNode {
    * Registers a state-scoped delayed (`after`) transition armed automatically upon entering this
    * state and cancelled automatically if this state exits before the delay elapses.
    */
-  public addDelayedTransition(
-    delayMs: number | ((ctx: IStatechartContext) => number),
-    target: TransitionTarget,
-    options?: IEventlessTransitionOptions,
+  public addDelayedTransition<TTarget = void>(
+    delayMs: number | ((ctx: IStateContext<TData>) => number),
+    target: TransitionTarget<TTarget>,
+    ...[options]: TransitionArguments<
+      TTarget,
+      IEventlessTransitionOptions<TData, NoInfer<TTarget>>
+    >
   ): this {
     if (typeof delayMs === 'number' && (!Number.isFinite(delayMs) || delayMs < 0)) {
       throw new StatechartValidationError(
@@ -249,11 +274,12 @@ export abstract class AbstractStateNode {
     this._assertAllowsOutgoingTransitions();
     this._delayedTransitions.push({
       source: this,
-      delayMs,
+      getDelayMs: typeof delayMs === 'number' ? () => delayMs : delayMs,
       target,
       kind: options?.kind ?? 'external',
       guard: options?.guard,
       action: options?.action,
+      createData: options?.createData,
     });
     return this;
   }
@@ -265,32 +291,31 @@ export abstract class AbstractStateNode {
    */
   public deferEvent<E extends object>(
     eventType: EventConstructor<E>,
-    guard?: (ctx: IStatechartContext, event: E) => boolean,
+    guard?: (ctx: IStateContext<TData>, event: NoInfer<E>) => boolean,
   ): this {
     this._assertAllowsOutgoingTransitions();
-    this._deferredEvents.push({
-      eventType: eventType as EventConstructor<object>,
-      guard:
-        guard === undefined
-          ? undefined
-          : (ctx: IStatechartContext, event: object): boolean => guard(ctx, event as E),
-    });
+    this._deferredEvents.push({ eventType, guard });
     return this;
+  }
+
+  /** @internal */
+  public _getDefaultDataFactory(): StateNodeOptions<TData>['createDefaultData'] {
+    return this._createDefaultData;
   }
 
   /**
    * Subclass hook invoked each time this state enters the active configuration.
    */
-  protected _onEnter(ctx: IStateEnterContext): void {
-    this._onEnterCallback?.(ctx);
+  protected _onEnter(ctx: IStateEnterContext<TData>): void {
+    this._hooks.onEnter?.(ctx);
   }
 
   /**
    * Subclass hook invoked each time this state exits the active configuration, prior to disposing
    * resources registered on the activation's {@link IStateEnterContext}.
    */
-  protected _onExit(ctx: IStatechartContext): void {
-    this._onExitCallback?.(ctx);
+  protected _onExit(ctx: IStateContext<TData>): void {
+    this._hooks.onExit?.(ctx);
   }
 
   /**
@@ -315,12 +340,12 @@ export abstract class AbstractStateNode {
   }
 
   /** @internal */
-  public _invokeEnter(ctx: IStateEnterContext): void {
+  public _invokeEnter(ctx: IStateEnterContext<TData>): void {
     this._onEnter(ctx);
   }
 
   /** @internal */
-  public _invokeExit(ctx: IStatechartContext): void {
+  public _invokeExit(ctx: IStateContext<TData>): void {
     this._onExit(ctx);
   }
 
@@ -341,10 +366,12 @@ export abstract class AbstractStateNode {
 }
 
 /**
- * Leaf state node with no child substates.
+ * Leaf state node with no child substates. Supply a data type to require a fresh value
+ * on every incoming transition. Use the default `void` for states without data.
+ * The interpreter owns the activation. Store long-lived services on the node itself.
  */
-export class AtomicState extends AbstractStateNode {
-  public constructor(id: string, options?: StateNodeOptions) {
+export class AtomicState<TData = void> extends AbstractStateNode<TData> {
+  public constructor(id: string, options?: StateNodeOptions<TData>) {
     super(id, options);
   }
 }
@@ -354,8 +381,8 @@ export class AtomicState extends AbstractStateNode {
  * parent {@link CompoundState} as completed and enables completion transitions on that parent (and
  * on any enclosing {@link ParallelState} once all sibling regions are completed).
  */
-export class FinalState extends AbstractStateNode {
-  public constructor(id: string, options?: StateNodeOptions) {
+export class FinalState<TData = void> extends AbstractStateNode<TData> {
+  public constructor(id: string, options?: StateNodeOptions<TData>) {
     super(id, options);
   }
 
@@ -370,10 +397,10 @@ export class FinalState extends AbstractStateNode {
  * Base class for structural container state nodes ({@link CompoundState} and
  * {@link ParallelState}).
  */
-export abstract class AbstractParentStateNode extends AbstractStateNode {
+export abstract class AbstractParentStateNode<TData = unknown> extends AbstractStateNode<TData> {
   private readonly _children: AbstractStateNode[];
 
-  public constructor(id: string, options?: StateNodeOptions) {
+  public constructor(id: string, options?: StateNodeOptions<TData>) {
     super(id, options);
     this._children = [];
   }
@@ -390,12 +417,13 @@ export abstract class AbstractParentStateNode extends AbstractStateNode {
    * reaches completion (entering a direct {@link FinalState} child of a {@link CompoundState}, or
    * completing every child region of a {@link ParallelState}).
    */
-  public addCompletionTransition(
-    target: TransitionTarget,
-    options?: IEventlessTransitionOptions,
+  public addCompletionTransition<TTarget = void>(
+    target: TransitionTarget<TTarget>,
+    ...[options]: TransitionArguments<
+      TTarget,
+      IEventlessTransitionOptions<TData, NoInfer<TTarget>>
+    >
   ): this {
-    const guard = options?.guard;
-    const action = options?.action;
     this._pushTransition({
       trigger: 'completion',
       source: this,
@@ -403,8 +431,9 @@ export abstract class AbstractParentStateNode extends AbstractStateNode {
       target,
       internal: false,
       kind: options?.kind ?? 'external',
-      guard: guard === undefined ? undefined : (ctx: IStatechartContext): boolean => guard(ctx),
-      action: action === undefined ? undefined : (ctx: IStatechartContext): void => action(ctx),
+      guard: options?.guard,
+      action: options?.action,
+      createData: options?.createData,
     });
     return this;
   }
@@ -422,12 +451,12 @@ export abstract class AbstractParentStateNode extends AbstractStateNode {
  * Exclusive-OR (XOR) composite state node: whenever a {@link CompoundState} is active, exactly one
  * of its direct child states is active.
  */
-export class CompoundState extends AbstractParentStateNode {
+export class CompoundState<TData = void> extends AbstractParentStateNode<TData> {
   private _initialChild: AbstractStateNode | null;
   private _initialAction: ((ctx: IStatechartContext) => void) | undefined;
   private readonly _historyStates: HistoryState[];
 
-  public constructor(id: string, options?: StateNodeOptions) {
+  public constructor(id: string, options?: StateNodeOptions<TData>) {
     super(id, options);
     this._initialChild = null;
     this._initialAction = undefined;
@@ -514,15 +543,15 @@ export class CompoundState extends AbstractParentStateNode {
  * its child regions ({@link CompoundState} or nested {@link ParallelState}) is active
  * simultaneously.
  */
-export class ParallelState extends AbstractParentStateNode {
-  public constructor(id: string, options?: StateNodeOptions) {
+export class ParallelState<TData = void> extends AbstractParentStateNode<TData> {
+  public constructor(id: string, options?: StateNodeOptions<TData>) {
     super(id, options);
   }
 
   /**
    * Attaches an orthogonal region to this parallel state.
    */
-  public addRegion(region: CompoundState | ParallelState): this {
+  public addRegion(region: CompoundState<unknown> | ParallelState<unknown>): this {
     this._appendChild(region);
     return this;
   }
@@ -530,7 +559,7 @@ export class ParallelState extends AbstractParentStateNode {
   /**
    * Attaches multiple orthogonal regions in document order.
    */
-  public addRegions(...regions: Array<CompoundState | ParallelState>): this {
+  public addRegions(...regions: Array<CompoundState<unknown> | ParallelState<unknown>>): this {
     for (let i = 0; i < regions.length; i++) {
       this._appendChild(regions[i]!);
     }

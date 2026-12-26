@@ -85,7 +85,7 @@ class CustomCounterState extends AtomicState {
 }
 
 describe('Statechart hierarchy, priority, and activation lifecycle', () => {
-  it('executes exact bottom-up exit, transition action, and top-down entry order', () => {
+  it('executes bottom-up exits, actions and top-down entries before committed cleanup', () => {
     const log: string[] = [];
 
     const s11 = new AtomicState('s11', {
@@ -139,31 +139,31 @@ describe('Statechart hierarchy, priority, and activation lifecycle', () => {
     chart.start();
 
     expect(log).toEqual(['enter:root', 'enter:s1', 'init:s1', 'enter:s11']);
-    expect(chart.isIn(root)).toBe(true);
-    expect(chart.isIn(s1)).toBe(true);
-    expect(chart.isIn(s11)).toBe(true);
-    expect(chart.isIn(s2)).toBe(false);
+    expect(chart.readIsIn(root, undefined)).toBe(true);
+    expect(chart.readIsIn(s1, undefined)).toBe(true);
+    expect(chart.readIsIn(s11, undefined)).toBe(true);
+    expect(chart.readIsIn(s2, undefined)).toBe(false);
 
     log.length = 0;
     chart.send(new PointerDownEvent(10, 20));
 
     expect(log).toEqual([
       'exit:s11',
-      'dispose:s11',
       'exit:s1',
-      'dispose:s1',
       'action:s11->s21',
       'enter:s2',
       'enter:s21',
+      'dispose:s11',
+      'dispose:s1',
     ]);
-    expect(chart.isIn(root)).toBe(true);
-    expect(chart.isIn(s1)).toBe(false);
-    expect(chart.isIn(s2)).toBe(true);
-    expect(chart.isIn(s21)).toBe(true);
+    expect(chart.readIsIn(root, undefined)).toBe(true);
+    expect(chart.readIsIn(s1, undefined)).toBe(false);
+    expect(chart.readIsIn(s2, undefined)).toBe(true);
+    expect(chart.readIsIn(s21, undefined)).toBe(true);
 
     log.length = 0;
     chart.dispose();
-    expect(log).toEqual(['exit:s21', 'dispose:s21', 'exit:s2', 'dispose:s2', 'exit:root']);
+    expect(log).toEqual(['exit:s21', 'exit:s2', 'exit:root', 'dispose:s21', 'dispose:s2']);
   });
 
   it('gives innermost states priority and bubbles to ancestors when guard returns false', () => {
@@ -196,24 +196,24 @@ describe('Statechart hierarchy, priority, and activation lifecycle', () => {
     chart.start();
 
     chart.send(new PointerDownEvent(0, 0));
-    expect(chart.isIn(pointing)).toBe(true);
+    expect(chart.readIsIn(pointing, undefined)).toBe(true);
 
     // Guard returns false -> stays in pointing
     chart.send(new PointerMoveEvent(2, 1));
-    expect(chart.isIn(pointing)).toBe(true);
+    expect(chart.readIsIn(pointing, undefined)).toBe(true);
 
     // Escape in pointing -> handled by inner pointing -> idle (does not bubble to activeGesture -> cancelled)
     chart.send(new EscapeKeyEvent());
-    expect(chart.isIn(idle)).toBe(true);
+    expect(chart.readIsIn(idle, undefined)).toBe(true);
 
     // Re-enter and cross drag threshold -> dragging
     chart.send(new PointerDownEvent(0, 0));
     chart.send(new PointerMoveEvent(10, 0));
-    expect(chart.isIn(dragging)).toBe(true);
+    expect(chart.readIsIn(dragging, undefined)).toBe(true);
 
     // Escape in dragging -> bubbles to activeGesture -> cancelled
     chart.send(new EscapeKeyEvent());
-    expect(chart.isIn(cancelled)).toBe(true);
+    expect(chart.readIsIn(cancelled, undefined)).toBe(true);
 
     chart.dispose();
   });
