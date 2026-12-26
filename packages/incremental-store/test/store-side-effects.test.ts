@@ -289,6 +289,89 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
     expect(store.readHas(loopId, undefined)).toBe(false);
   });
 
+  it('excludes rolled-back context writes from table hooks and both commit diffs', () => {
+    const comments = store.getTable(ReviewComment);
+    const original = new ReviewComment(comments.createId('original'), 'Original');
+    const updated = original.withText('Saved');
+    const retained = new ReviewComment(comments.createId('retained'), 'Retained');
+    const dropped = new ReviewComment(comments.createId('dropped'), 'Discarded');
+    const added = new ReviewComment(comments.createId('added'), 'Added');
+    store.put([original, retained]);
+    const created = vi.fn();
+    const changed = vi.fn();
+    const deleted = vi.fn();
+    const willCommit = vi.fn();
+    const didCommit = vi.fn();
+    const history = vi.fn();
+    disposables.add(comments.onDidCreate(created));
+    disposables.add(comments.onDidUpdate(changed));
+    disposables.add(comments.onDidDelete(deleted));
+    disposables.add(store.onWillCommit(willCommit));
+    disposables.add(store.onDidCommit(didCommit));
+    disposables.add(store.onDidChange(history));
+    const recorder = disposables.add(store.beginChangeRecorder());
+
+    const outer = store.beginTransaction();
+    try {
+      store.put([updated]);
+      const inner = context.beginTransaction();
+      try {
+        store.put([dropped, updated.withText('Discarded')]);
+        store.remove([retained.id]);
+      } finally {
+        inner.dispose();
+      }
+      // Reuse the history version of the first discarded write.
+      store.put([added]);
+      outer.commit();
+    } finally {
+      outer.dispose();
+    }
+
+    const changes = {
+      added: { [added.id]: added },
+      updated: { [original.id]: [original, updated] },
+      removed: {},
+    };
+    expect(created).toHaveBeenCalledExactlyOnceWith(added, 'user');
+    expect(changed).toHaveBeenCalledExactlyOnceWith(original, updated, 'user');
+    expect(deleted).not.toHaveBeenCalled();
+    expect(willCommit).toHaveBeenCalledExactlyOnceWith(changes, 'user');
+    expect(didCommit).toHaveBeenCalledExactlyOnceWith({ changes, source: 'user' });
+    expect(history).toHaveBeenCalledExactlyOnceWith({ changes, source: 'user' });
+    expect(recorder.getChanges()).toEqual(changes);
+  });
+
+  it('ignores context savepoints rolled back inside table and commit hooks', () => {
+    const comments = store.getTable(ReviewComment);
+    const saved = new ReviewComment(comments.createId('saved'), 'Saved');
+    const discarded = new ReviewComment(comments.createId('discarded'), 'Discarded');
+    const tryEdit = () => {
+      const nested = context.beginTransaction();
+      try {
+        store.put([discarded]);
+      } finally {
+        nested.dispose();
+      }
+    };
+    const willCommit = vi.fn(tryEdit);
+    const didCommit = vi.fn();
+    disposables.add(comments.onDidCreate(tryEdit));
+    disposables.add(store.onWillCommit(willCommit));
+    disposables.add(store.onDidCommit(didCommit));
+
+    const tx = store.beginTransaction({ source: 'remote' });
+    try {
+      store.put([saved]);
+      tx.commit();
+    } finally {
+      tx.dispose();
+    }
+    const changes = { added: { [saved.id]: saved }, updated: {}, removed: {} };
+    expect(willCommit).toHaveBeenCalledExactlyOnceWith(changes, 'remote');
+    expect(didCommit).toHaveBeenCalledExactlyOnceWith({ changes, source: 'remote' });
+  });
+
   it('delivers squashed updates and table cascades without a history subscription', () => {
     const comments = store.getTable(ReviewComment);
     const original = new ReviewComment(comments.createId('main'), 'Original');

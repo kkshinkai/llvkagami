@@ -164,6 +164,135 @@ describe('Store history, onDidChange, and StoreChangeRecorder (H)', () => {
     expect(finalListener).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['subscribe', 'unsubscribe'] as const)(
+    'keeps uncommitted history private when listeners %s during a transaction',
+    (operation) => {
+      const store = disposables.add(new Store<ReviewComment>(context));
+      const comments = store.getTable(ReviewComment);
+      const dropped = new ReviewComment(comments.createId('discarded'), 'Discarded');
+      const saved = new ReviewComment(comments.createId('saved'), 'Saved');
+      const first = vi.fn();
+      const second = vi.fn();
+      disposables.add(store.onDidChange(first));
+      const subscription = operation === 'unsubscribe' ? store.onDidChange(second) : undefined;
+      const tx = store.beginTransaction();
+      try {
+        store.put([dropped]);
+        if (subscription) {
+          subscription.dispose();
+        } else {
+          disposables.add(store.onDidChange(second));
+        }
+        expect(first).not.toHaveBeenCalled();
+        expect(second).not.toHaveBeenCalled();
+      } finally {
+        tx.dispose();
+      }
+      expect(first).not.toHaveBeenCalled();
+      expect(second).not.toHaveBeenCalled();
+
+      store.put([saved]);
+      const changes = { added: { [saved.id]: saved }, updated: {}, removed: {} };
+      expect(first).toHaveBeenCalledExactlyOnceWith({ changes, source: 'user' });
+      expect(second).toHaveBeenCalledTimes(operation === 'subscribe' ? 1 : 0);
+    }
+  );
+
+  it('does not leak a rejected commit when onWillCommit registers a history listener', () => {
+    const store = disposables.add(new Store<ReviewComment>(context));
+    const comment = new ReviewComment(store.getTable(ReviewComment).createId(), 'Draft');
+    const history = vi.fn();
+    disposables.add(store.onDidChange(history));
+    disposables.add(
+      store.onWillCommit(() => {
+        disposables.add(store.onDidChange(history));
+        throw new Error('Rejected');
+      })
+    );
+    expect(() => store.put([comment])).toThrow('Rejected');
+    expect(history).not.toHaveBeenCalled();
+    expect(store.readHas(comment.id, undefined)).toBe(false);
+  });
+
+  it('preserves subscription boundaries without publishing an open transaction', () => {
+    const store = disposables.add(new Store<ReviewComment>(context));
+    const comments = store.getTable(ReviewComment);
+    const first = new ReviewComment(comments.createId('first'), 'First');
+    const second = new ReviewComment(comments.createId('second'), 'Second');
+    const early: string[] = [];
+    const late: string[] = [];
+    const commits = vi.fn();
+    disposables.add(store.onDidCommit(commits));
+    disposables.add(store.onDidChange(({ changes }) => early.push(...Object.keys(changes.added))));
+    const tx = store.beginTransaction();
+    try {
+      store.put([first]);
+      disposables.add(store.onDidChange(({ changes }) => late.push(...Object.keys(changes.added))));
+      store.put([second]);
+      expect(early).toEqual([]);
+      expect(late).toEqual([]);
+      tx.commit();
+    } finally {
+      tx.dispose();
+    }
+    expect(early).toEqual([first.id, second.id]);
+    expect(late).toEqual([second.id]);
+    expect(commits).toHaveBeenCalledTimes(1);
+  });
+
+  it('delivers earlier scheduled changes to a departing listener without leaking a rollback', () => {
+    const frame = disposables.add(new Emitter<void>());
+    const historyScheduler = disposables.add(new EventScheduler(frame.event));
+    const store = disposables.add(new Store<ReviewComment>(context, { historyScheduler }));
+    const comments = store.getTable(ReviewComment);
+    const first = new ReviewComment(comments.createId('first'), 'Saved');
+    const dropped = new ReviewComment(comments.createId('dropped'), 'Discarded');
+    const last = new ReviewComment(comments.createId('last'), 'Saved');
+    const early: string[] = [];
+    const late: string[] = [];
+    const sub = store.onDidChange(({ changes }) => early.push(...Object.keys(changes.added)));
+    store.put([first]);
+
+    const tx = context.beginTransaction();
+    try {
+      store.put([dropped]);
+      sub.dispose();
+      expect(early).toEqual([first.id]);
+      disposables.add(store.onDidChange(({ changes }) => late.push(...Object.keys(changes.added))));
+    } finally {
+      tx.dispose();
+    }
+    store.put([last]);
+    expect(late).toEqual([]);
+    frame.fire();
+    expect(early).toEqual([first.id]);
+    expect(late).toEqual([last.id]);
+  });
+
+  it('flushes only previously committed history when a scheduler fires in an open context', () => {
+    const frame = disposables.add(new Emitter<void>());
+    const historyScheduler = disposables.add(new EventScheduler(frame.event));
+    const store = disposables.add(new Store<ReviewComment>(context, { historyScheduler }));
+    const comments = store.getTable(ReviewComment);
+    const first = new ReviewComment(comments.createId('first'), 'First');
+    const second = new ReviewComment(comments.createId('second'), 'Second');
+    const history: string[][] = [];
+    disposables.add(store.onDidChange(({ changes }) => history.push(Object.keys(changes.added))));
+    store.put([first]);
+    const tx = context.beginTransaction();
+    try {
+      store.put([second]);
+      frame.fire();
+      expect(history).toEqual([[first.id]]);
+      tx.commit();
+    } finally {
+      tx.dispose();
+    }
+    expect(history).toEqual([[first.id]]);
+    frame.fire();
+    expect(history).toEqual([[first.id], [second.id]]);
+  });
+
   it('delivers only successful store commits when the enclosing context settles', () => {
     const store = disposables.add(new Store<ReviewComment>(context));
     const comments = store.getTable(ReviewComment);

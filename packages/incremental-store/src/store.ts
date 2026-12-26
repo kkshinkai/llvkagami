@@ -1,6 +1,7 @@
 import { Emitter, type Event } from '@llvkagami/event';
 import {
   ComputedValue,
+  EMPTY_ARRAY,
   Reaction,
   UNINITIALIZED,
   WritableValue,
@@ -134,13 +135,13 @@ export interface ApplyDiffOptions {
 
 interface PendingRecordChange<R extends AnyRecord> {
   readonly before: R | null;
-  after: R | null;
+  readonly after: R | null;
 }
 
 interface StoreTransactionFrame<R extends AnyRecord> {
   readonly parent: StoreTransactionFrame<R> | null;
   readonly contextTx: Transaction;
-  readonly pendingChanges: Map<IdOf<R>, PendingRecordChange<R>>;
+  readonly originalRecords: Map<IdOf<R>, R | null>;
   readonly suppressSideEffects: boolean;
   source: ChangeSource;
   settled: boolean;
@@ -213,43 +214,19 @@ interface HistoryInterceptor<R extends AnyRecord> {
   onDiscardFrom?(version: number): void;
 }
 
-function squashHistoryEntries<R extends AnyRecord>(
-  entries: readonly HistoryEntry<R>[],
-  isEqual: EqualityComparer<R>
-): HistoryEntry<R>[] {
-  if (entries.length === 0) {
-    return [];
-  }
+interface HistoryBatch<R extends AnyRecord> {
+  readonly lastListenerId: number;
+  readonly entry: HistoryEntry<R>;
+}
 
-  const chunks: HistoryEntry<R>[][] = [];
-  let currentChunk: HistoryEntry<R>[] = [entries[0]];
-
-  for (let i = 1; i < entries.length; i++) {
-    const entry = entries[i];
-    if (currentChunk[0].source !== entry.source) {
-      chunks.push(currentChunk);
-      currentChunk = [];
-    }
-    currentChunk.push(entry);
-  }
-  chunks.push(currentChunk);
-
-  return chunks.map((chunk) => ({
-    source: chunk[0].source,
-    changes:
-      chunk.length === 1
-        ? chunk[0].changes
-        : squashRecordDiffs(
-            chunk.map((item) => item.changes),
-            { isEqual }
-          ),
-  }));
+interface BufferedHistoryEntry<R extends AnyRecord> extends HistoryBatch<R> {
+  readonly version: number;
 }
 
 class HistoryAccumulator<R extends AnyRecord> {
   private readonly _isEqual: EqualityComparer<R>;
-  private _entries: HistoryEntry<R>[] = [];
-  private _versions: number[] = [];
+  private readonly _entries: BufferedHistoryEntry<R>[] = [];
+  private _committedCount = 0;
   private readonly _interceptors = new Set<HistoryInterceptor<R>>();
 
   public constructor(isEqual: EqualityComparer<R>) {
@@ -267,38 +244,72 @@ class HistoryAccumulator<R extends AnyRecord> {
     return this._interceptors.size > 0;
   }
 
-  public add(entry: HistoryEntry<R>, version: number, retainForListeners: boolean): void {
+  public add(entry: HistoryEntry<R>, version: number, lastListenerId: number | undefined): void {
     this.discardFrom(version);
-    if (retainForListeners) {
-      this._entries.push(entry);
-      this._versions.push(version);
+    if (lastListenerId !== undefined) {
+      this._entries.push({ entry, version, lastListenerId });
     }
     for (const interceptor of this._interceptors) {
       interceptor.onAdd(entry, version);
     }
   }
 
-  public flush(currentVersion: number): HistoryEntry<R>[] {
+  // Only the synchronous reaction to a settled context can advance this boundary. A listener
+  // change or a scheduled flush can consume the committed prefix while a new transaction is open.
+  public markCommitted(currentVersion: number): void {
     this.discardFrom(currentVersion + 1);
-    if (this._entries.length === 0) {
-      return [];
+    this._committedCount = this._entries.length;
+  }
+
+  public hasCommittedEntries(): boolean {
+    return this._committedCount > 0;
+  }
+
+  public flush(): readonly HistoryBatch<R>[] {
+    if (this._committedCount === 0) {
+      return EMPTY_ARRAY;
     }
-    const squashed = squashHistoryEntries(this._entries, this._isEqual);
-    this.clearEntriesOnly();
-    return squashed;
+    const committed = this._entries.splice(0, this._committedCount);
+    this._committedCount = 0;
+    if (committed.length === 1) {
+      return committed;
+    }
+
+    const batches: HistoryBatch<R>[] = [];
+    let start = 0;
+    while (start < committed.length) {
+      const { entry, lastListenerId } = committed[start];
+      // Preserve both the mutation source and the set of eligible subscribers when squashing.
+      let end = start + 1;
+      while (
+        end < committed.length &&
+        committed[end].entry.source === entry.source &&
+        committed[end].lastListenerId === lastListenerId
+      ) {
+        end++;
+      }
+      if (end === start + 1) {
+        batches.push(committed[start]);
+      } else {
+        const diffs = committed.slice(start, end).map((item) => item.entry.changes);
+        const changes = squashRecordDiffs(diffs, { isEqual: this._isEqual });
+        batches.push({ lastListenerId, entry: { source: entry.source, changes } });
+      }
+      start = end;
+    }
+    return batches;
   }
 
   public clearEntriesOnly(): void {
-    this._entries = [];
-    this._versions = [];
+    this._entries.length = 0;
+    this._committedCount = 0;
   }
 
   public discardFrom(version: number): void {
     while (
-      this._versions.length > 0 &&
-      this._versions[this._versions.length - 1] >= version
+      this._entries.length > this._committedCount &&
+      this._entries.at(-1)!.version >= version
     ) {
-      this._versions.pop();
       this._entries.pop();
     }
     for (const interceptor of this._interceptors) {
@@ -492,11 +503,14 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
   public readonly onDidCommit: Event<HistoryEntry<R>>;
 
   /**
-   * Event fired with squashed {@link HistoryEntry} batches (coalescing adjacent same-source
-   * entries while preserving `'user'` vs `'remote'` boundaries).
+   * Delivers committed {@link HistoryEntry} batches, coalescing adjacent writes by source
+   * and subscription boundary. A listener receives only writes made after it subscribed.
    *
-   * Fires synchronously upon outermost transaction commit by default, or according to
-   * {@link StoreOptions.historyScheduler} when configured.
+   * Fires synchronously when the outermost context transaction commits by default, or according
+   * to {@link StoreOptions.historyScheduler}. Subscribing or disposing a listener flushes any
+   * previously committed history to existing listeners. Writes still inside a transaction wait
+   * for commit and are discarded on rollback. Disposing a listener ends its subscription
+   * immediately, including for writes that have yet to commit.
    */
   public readonly onDidChange: Event<HistoryEntry<R>>;
 
@@ -515,8 +529,8 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
   private readonly _commitEmitter: Emitter<HistoryEntry<R>>;
   private readonly _commitReaction: Reaction<void>;
   private _pendingCommits: { version: number; entry: HistoryEntry<R> }[] = [];
-  private readonly _changeEmitter: Emitter<HistoryEntry<R>>;
-  private readonly _historyReaction: Reaction<void>;
+  private readonly _changeEmitter: Emitter<HistoryBatch<R>>;
+  private _lastChangeListenerId = 0;
 
   private _activeTxFrame: StoreTransactionFrame<R> | null = null;
   private _globalSideEffectsEnabled = true;
@@ -545,60 +559,54 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
     });
     this._sideEffects = new StoreSideEffectsRegistry<R>();
 
-    // A store transaction can still be rolled back by an enclosing context savepoint. Observe
-    // the same rollback-aware revision as history, without its scheduler or source grouping.
+    // Observe settlement synchronously even with a history scheduler. Only the delivery of
+    // committed entries may be delayed. The stable callback lets schedulers coalesce writes.
     const historyScheduler = options?.historyScheduler;
+    const flushHistory = () => this._flushHistory();
     this._commitReaction = this._register(
       new Reaction(
         context,
         (reader) => {
-          this._history.read(reader);
-          if (this._pendingCommits.length === 0) {
-            return;
-          }
+          const version = this._history.read(reader);
+          this._historyAccumulator.markCommitted(version);
           if (historyScheduler) {
-            this._flushCommits();
+            this._flushCommits(version);
+            if (this._historyAccumulator.hasCommittedEntries()) {
+              historyScheduler.schedule(flushHistory);
+            }
           } else {
-            this._flushHistory();
+            // Snapshot history before onDidCommit listeners can start another transaction.
+            const batches = this._historyAccumulator.flush();
+            this._flushCommits(version);
+            this._deliverHistory(batches);
           }
         },
         { name: `${this._name}:commitReaction` }
       )
     );
-    // Capture the baseline before any writes. Attaching the first listener from a table hook
-    // must not advance that baseline to the version still awaiting commit.
+    // Capture the baseline before a table hook can attach the first listener mid-transaction.
     this._commitReaction.execute();
+    const observeCommits = () => {
+      if (!this._commitReaction.isActivelyListening()) {
+        this._commitReaction.attach();
+      }
+    };
     this._commitEmitter = this._register(
       new Emitter<HistoryEntry<R>>({
-        onWillAddFirstListener: () => this._commitReaction.attach(),
+        onWillAddFirstListener: observeCommits,
         onDidRemoveLastListener: () => {
-          this._commitReaction.detach();
           this._pendingCommits = [];
+          if (!this._changeEmitter.hasListeners()) {
+            this._commitReaction.detach();
+          }
         },
       })
     );
     this.onDidCommit = this._commitEmitter.event;
 
-    this._historyReaction = new Reaction(
-      context,
-      (reader) => {
-        this._history.read(reader);
-        this._flushHistory();
-      },
-      {
-        name: `${this._name}:historyReaction`,
-        scheduler: historyScheduler,
-      }
-    );
-
     this._changeEmitter = this._register(
-      new Emitter<HistoryEntry<R>>({
-        onWillAddFirstListener: () => {
-          if (!this._historyReaction.isActivelyListening()) {
-            this._historyReaction.start();
-            this._historyReaction.execute();
-          }
-        },
+      new Emitter<HistoryBatch<R>>({
+        onWillAddFirstListener: observeCommits,
         onWillRemoveListener: () => {
           if (!this._isFlushingHistory) {
             try {
@@ -609,8 +617,10 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
           }
         },
         onDidRemoveLastListener: () => {
-          this._historyReaction.stop();
           this._historyAccumulator.clearEntriesOnly();
+          if (!this._commitEmitter.hasListeners()) {
+            this._commitReaction.detach();
+          }
         },
         onListenerError: (error) => {
           if (this._flushErrors !== null) {
@@ -626,7 +636,18 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
       if (!this._isFlushingHistory) {
         this._flushHistory();
       }
-      return this._changeEmitter.event(listener, thisArgs, disposables);
+      // A write can still roll back, so subscribing cannot force it out to existing listeners.
+      // Keep registration order independent of history versions, which rollbacks can reuse.
+      const listenerId = ++this._lastChangeListenerId;
+      return this._changeEmitter.event(
+        ({ entry, lastListenerId }) => {
+          if (listenerId <= lastListenerId) {
+            listener.call(thisArgs, entry);
+          }
+        },
+        undefined,
+        disposables
+      );
     };
   }
 
@@ -648,7 +669,6 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
     try {
       this._flushHistory();
     } finally {
-      this._historyReaction.dispose();
       super.dispose();
     }
   }
@@ -778,21 +798,21 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
               // `initialFrom` reference and drop the transient update (`S12`).
               this._records.set(id, initialFrom);
               delete updates[id];
-              this._recordPendingChange(currentStored, initialFrom);
+              this._rememberOriginal(id, currentStored);
               continue;
             }
             this._records.set(id, candidate);
             updates[id] = [initialFrom, candidate];
           }
 
-          this._recordPendingChange(currentStored, candidate);
+          this._rememberOriginal(id, currentStored);
         } else {
           if (runInterceptors) {
             candidate = this._sideEffects.handleWillCreate(candidate, source);
           }
           const createdId = candidate.id as IdOf<R>;
           additions[createdId] = candidate;
-          this._recordPendingChange(null, candidate);
+          this._rememberOriginal(createdId, null);
           this._records.set(createdId, candidate);
         }
       }
@@ -865,7 +885,7 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
           for (let i = 0; i < actuallyDeleted.length; i++) {
             const [deletedId, deletedRecord] = actuallyDeleted[i];
             removed[deletedId] = deletedRecord;
-            this._recordPendingChange(deletedRecord, null);
+            this._rememberOriginal(deletedId, deletedRecord);
           }
           this._recordHistoryDiff({
             added: {} as Record<IdOf<R>, R>,
@@ -935,7 +955,9 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
    * Nested `beginTransaction()` calls establish independent rollback savepoints: calling `commit()`
    * folds the nested transaction's changes and `onDid*` events into the parent transaction, whereas
    * calling `abort()` (or leaving `commit()` uncalled in `finally { tx.dispose(); }`) reverts only
-   * the nested transaction's mutations and pending `onDid*` events.
+   * the nested transaction's mutations and pending `onDid*` events. If a nested
+   * {@link IncrementalContext.beginTransaction} scope rolls back, table hooks and commit
+   * diffs also exclude those writes.
    */
   public beginTransaction(options?: StoreTransactionOptions): StoreTransaction {
     const parent = this._activeTxFrame;
@@ -952,7 +974,7 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
     const frame: StoreTransactionFrame<R> = {
       parent,
       contextTx,
-      pendingChanges: new Map<IdOf<R>, PendingRecordChange<R>>(),
+      originalRecords: new Map<IdOf<R>, R | null>(),
       suppressSideEffects,
       source: resolvedSource,
       settled: false,
@@ -1169,15 +1191,12 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
     if (frame.parent !== null) {
       frame.settled = true;
       frame.contextTx.commit();
-      for (const [id, event] of frame.pendingChanges) {
-        const parentExisting = frame.parent.pendingChanges.get(id);
-        if (parentExisting !== undefined) {
-          parentExisting.after = event.after;
-        } else {
-          frame.parent.pendingChanges.set(id, event);
+      for (const [id, before] of frame.originalRecords) {
+        if (!frame.parent.originalRecords.has(id)) {
+          frame.parent.originalRecords.set(id, before);
         }
       }
-      frame.pendingChanges.clear();
+      frame.originalRecords.clear();
       this._activeTxFrame = frame.parent;
       return;
     }
@@ -1214,7 +1233,7 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
     }
 
     frame.settled = true;
-    frame.pendingChanges.clear();
+    frame.originalRecords.clear();
     this._activeTxFrame = frame.parent;
     frame.contextTx.abort();
     this._historyAccumulator.discardFrom(this._history.read(undefined) + 1);
@@ -1224,10 +1243,10 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
    * @internal
    */
   public _flushHistory(): void {
-    const currentVersion = this._history.read(undefined);
-    // Snapshot synchronous history before onDidCommit listeners can start another transaction.
-    const entries = this._historyAccumulator.flush(currentVersion);
-    this._flushCommits();
+    this._deliverHistory(this._historyAccumulator.flush());
+  }
+
+  private _deliverHistory(entries: readonly HistoryBatch<R>[]): void {
     if (entries.length === 0) {
       return;
     }
@@ -1251,11 +1270,10 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
     }
   }
 
-  private _flushCommits(): void {
-    if (this._pendingCommits.length === 0 || this._context.isInTransaction()) {
+  private _flushCommits(version: number): void {
+    if (this._pendingCommits.length === 0) {
       return;
     }
-    const version = this._history.read(undefined);
     const commits = this._pendingCommits;
     this._pendingCommits = [];
     for (const commit of commits) {
@@ -1269,11 +1287,11 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
     let cursor = this._activeTxFrame;
     while (cursor !== null && cursor !== target) {
       cursor.settled = true;
-      cursor.pendingChanges.clear();
+      cursor.originalRecords.clear();
       cursor = cursor.parent;
     }
     target.settled = true;
-    target.pendingChanges.clear();
+    target.originalRecords.clear();
     this._activeTxFrame = target.parent;
     try {
       target.contextTx.abort();
@@ -1282,17 +1300,10 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
     }
   }
 
-  private _recordPendingChange(before: R | null, after: R | null): void {
-    if (before === after) {
-      return;
-    }
-    const frame = this._activeTxFrame!;
-    const id = (before ?? after)!.id as IdOf<R>;
-    const existing = frame.pendingChanges.get(id);
-    if (existing !== undefined) {
-      existing.after = after;
-    } else {
-      frame.pendingChanges.set(id, { before, after });
+  private _rememberOriginal(id: IdOf<R>, before: R | null): void {
+    const originals = this._activeTxFrame!.originalRecords;
+    if (!originals.has(id)) {
+      originals.set(id, before);
     }
   }
 
@@ -1303,13 +1314,13 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
     while (this._pendingCommits.length > 0 && this._pendingCommits.at(-1)!.version >= nextVersion) {
       this._pendingCommits.pop();
     }
-    // Advance `_history` before calling `_historyAccumulator.add` so any synchronous interceptor
-    // triggering a listener subscription (`_flushHistory`) sees `nextVersion` as committed (`H8`).
+    // Synchronous recorders see the pending version immediately. History listeners wait for
+    // the outermost incremental transaction to settle.
     this._history.set(nextVersion, changes);
     this._historyAccumulator.add(
       { changes, source },
       nextVersion,
-      this._changeEmitter.hasListeners()
+      this._changeEmitter.hasListeners() ? this._lastChangeListenerId : undefined
     );
   }
 
@@ -1323,18 +1334,14 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
     // Writes from table onDid* or onWillCommit hooks are local, even for remote input (AO8).
     frame.source = 'user';
 
+    let batch = this._takePendingChanges(frame);
     do {
       const runHooks = this.areSideEffectsEnabled();
-      if (!runHooks && !this._commitEmitter.hasListeners()) {
-        frame.pendingChanges.clear();
-        break;
-      }
       if (++updateDepth > 100) {
         throw new Error('Maximum store update depth exceeded.');
       }
 
-      if (frame.pendingChanges.size > 0) {
-        const batch = this._takePendingChanges(frame);
+      if (batch.length > 0) {
         if (runHooks) {
           this._dispatchTableHooks(batch, dispatchSource);
         }
@@ -1342,7 +1349,7 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
         // A table hook can subscribe to commit events. Keep earlier batches while cascading
         // so a listener registered in a later table pass still receives the full diff.
         if (
-          frame.pendingChanges.size > 0 ||
+          frame.originalRecords.size > 0 ||
           this._sideEffects.hasWillCommitHandlers() ||
           this._commitEmitter.hasListeners()
         ) {
@@ -1350,8 +1357,9 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
         }
       }
 
+      batch = this._takePendingChanges(frame);
       if (
-        frame.pendingChanges.size === 0 &&
+        batch.length === 0 &&
         this.areSideEffectsEnabled() &&
         this._sideEffects.hasWillCommitHandlers()
       ) {
@@ -1359,9 +1367,10 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
         squashRecordDiffsMutable(changes, batches, firstUnreported, this._recordEquals);
         firstUnreported = batches.length;
         this._sideEffects.handleWillCommit(changes, dispatchSource);
+        batch = this._takePendingChanges(frame);
       }
       dispatchSource = 'user';
-    } while (frame.pendingChanges.size > 0);
+    } while (batch.length > 0);
 
     if (!this._commitEmitter.hasListeners()) {
       return undefined;
@@ -1371,16 +1380,26 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
       : squashRecordDiffs(batches, { isEqual: this._recordEquals });
   }
 
-  private _takePendingChanges(frame: StoreTransactionFrame<R>): PendingRecordChange<R>[] {
+  private _takePendingChanges(frame: StoreTransactionFrame<R>): readonly PendingRecordChange<R>[] {
+    if (frame.originalRecords.size === 0) {
+      return EMPTY_ARRAY;
+    }
+    if (!this.areSideEffectsEnabled() && !this._commitEmitter.hasListeners()) {
+      frame.originalRecords.clear();
+      return EMPTY_ARRAY;
+    }
+
+    // A nested IncrementalContext savepoint can restore records without touching the store
+    // frame. Snapshot the surviving values before any table hook can start the next pass.
     const batch: PendingRecordChange<R>[] = [];
-    for (const change of frame.pendingChanges.values()) {
-      const { before, after } = change;
+    for (const [id, before] of frame.originalRecords) {
+      const after = this._records.read(id, undefined) ?? null;
       if (before === after || (before && after && this._areRecordsEqual(before, after))) {
         continue;
       }
-      batch.push(change);
+      batch.push({ before, after });
     }
-    frame.pendingChanges.clear();
+    frame.originalRecords.clear();
     return batch;
   }
 
