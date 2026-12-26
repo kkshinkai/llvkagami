@@ -1,5 +1,6 @@
 import {
   ComputedValue,
+  EqualityComparer,
   type IReader,
   type UNINITIALIZED,
   type ValueOptions,
@@ -17,10 +18,57 @@ import type { StoreTable } from './store-table.js';
 export type IndexMap<S extends AnyRecord, TKey> = ReadonlyMap<TKey, ReadonlySet<IdOf<S>>>;
 
 /**
- * Incremental diff emitted by a {@link StoreIndex}, mapping each affected property value `TKey`
- * to the {@link CollectionDiff} of record IDs added to or removed from that value's bucket.
+ * Incremental diff emitted by a single-value or multi-value index, mapping each affected key
+ * to the {@link CollectionDiff} of record IDs added to or removed from its bucket.
  */
 export type IndexDiff<S extends AnyRecord, TKey> = ReadonlyMap<TKey, CollectionDiff<IdOf<S>>>;
+
+/** Computes the next index snapshot and any available changes since the previous one. */
+export type IndexComputation<S extends AnyRecord, TKey> = (
+  reader: IReader,
+  previousValue: IndexMap<S, TKey> | UNINITIALIZED
+) => IndexMap<S, TKey> | WithDiff<IndexMap<S, TKey>, IndexDiff<S, TKey>>;
+
+abstract class AbstractStoreIndex<S extends AnyRecord, TKey, TValue> extends ComputedValue<
+  IndexMap<S, TKey>,
+  IndexDiff<S, TKey>
+> {
+  private readonly _table: StoreTable<S>;
+  private readonly _extractor: (record: S) => TValue | undefined;
+
+  public constructor(
+    table: StoreTable<S>,
+    extractor: (record: S) => TValue | undefined,
+    compute: IndexComputation<S, TKey>,
+    options?: ValueOptions<IndexMap<S, TKey>, IndexDiff<S, TKey>>
+  ) {
+    super(table.getContext(), compute, options);
+    this._table = table;
+    this._extractor = extractor;
+  }
+
+  /**
+   * Returns this index's owning table. Tables in distinct stores own distinct indexes even
+   * when they share a record class and an incremental context.
+   */
+  public getTable(): StoreTable<S> {
+    return this._table;
+  }
+
+  /**
+   * Returns the record `type` discriminator of this index.
+   */
+  public getRecordType(): S['type'] {
+    return this._table.getType();
+  }
+
+  /**
+   * @internal
+   */
+  public _extract(record: S): TValue | undefined {
+    return this._extractor(record);
+  }
+}
 
 /**
  * Reactive secondary index owned by the table that created it. Keep the index on the model
@@ -39,49 +87,7 @@ export type IndexDiff<S extends AnyRecord, TKey> = ReadonlyMap<TKey, CollectionD
  * const inMain = markers.createQuery(byFile.equalTo('Main.java'));
  * ```
  */
-export class StoreIndex<S extends AnyRecord, TKey> extends ComputedValue<
-  IndexMap<S, TKey>,
-  IndexDiff<S, TKey>
-> {
-  private readonly _table: StoreTable<S>;
-  private readonly _extractor: (record: S) => TKey | undefined;
-
-  public constructor(
-    table: StoreTable<S>,
-    extractor: (record: S) => TKey | undefined,
-    compute: (
-      reader: IReader,
-      previousValue: IndexMap<S, TKey> | UNINITIALIZED
-    ) => IndexMap<S, TKey> | WithDiff<IndexMap<S, TKey>, IndexDiff<S, TKey>>,
-    options?: ValueOptions<IndexMap<S, TKey>, IndexDiff<S, TKey>>
-  ) {
-    super(table.getContext(), compute, options);
-    this._table = table;
-    this._extractor = extractor;
-  }
-
-  /**
-   * Returns this index's owning table. Tables in distinct stores own distinct indexes even
-   * when they share a record class and an incremental context.
-   */
-  public getTable(): StoreTable<S> {
-    return this._table;
-  }
-
-  /**
-   * Returns the record `type` discriminator indexed by this `StoreIndex`.
-   */
-  public getRecordType(): S['type'] {
-    return this._table.getType();
-  }
-
-  /**
-   * @internal
-   */
-  public _extract(record: S): TKey | undefined {
-    return this._extractor(record);
-  }
-
+export class StoreIndex<S extends AnyRecord, TKey> extends AbstractStoreIndex<S, TKey, TKey> {
   /**
    * Creates an index-backed equality condition matching records whose extracted value equals `value`
    * (using `SameValueZero`, matching JavaScript `Map` key semantics).
@@ -116,5 +122,52 @@ export class StoreIndex<S extends AnyRecord, TKey> extends ComputedValue<
       operator: 'greaterThan',
       target: value,
     });
+  }
+}
+
+/**
+ * Incremental index in which a record can belong to several key buckets. Create one with
+ * {@link StoreTable.createMultiValueIndex} and reuse it across reads and queries.
+ *
+ * Each bucket holds a record ID at most once. Reordering keys or repeating a key leaves
+ * membership unchanged. Treat the map and its ID sets as immutable. Reading the map tracks
+ * the whole index. Pass a {@link contains} condition to {@link StoreTable.createQuery} to
+ * track just the matches.
+ *
+ * @example
+ * ```ts
+ * const byImport = files.createMultiValueIndex(file => file.getImportedModuleNames());
+ * const references = files.createQuery(byImport.contains('@llvkagami/event'));
+ * const ids = references.readIds(reader);
+ * ```
+ */
+export class StoreMultiValueIndex<S extends AnyRecord, TKey> extends AbstractStoreIndex<
+  S,
+  TKey,
+  Iterable<TKey | undefined>
+> {
+  /**
+   * Matches records that supply `key` at least once, using the same equality as JavaScript
+   * `Map`. Combine two `contains` conditions with {@link StoreCondition.and} to require both keys.
+   */
+  public contains(key: TKey): StoreCondition<S> {
+    return StoreCondition._fromClause<S>({ index: this, operator: 'contains', target: key });
+  }
+
+  /** @internal */
+  public _contains(record: S, key: TKey): boolean {
+    const keys = this._extract(record);
+    if (keys === undefined || key === undefined) {
+      return false;
+    }
+    if (keys instanceof Set) {
+      return keys.has(key);
+    }
+    for (const candidate of keys) {
+      if (EqualityComparer.strict(candidate, key)) {
+        return true;
+      }
+    }
+    return false;
   }
 }

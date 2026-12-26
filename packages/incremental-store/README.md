@@ -13,7 +13,7 @@ npm install @llvkagami/incremental-store
 - **Record contract**: `IRecord`, `RecordId`, `IdOf`, `RecordFromId`, `RecordClass`, `AnyRecord`, `isRecord`
 - **Reactive collections**: `AtomMap`, `AtomSet`, `CollectionDiff`, `IncrementalSetConstructor`, `intersectSets`, `diffSets`
 - **Store & transactions**: `Store`, `StoreTable`, `StoreTransaction`, `StoreChangeRecorder`, `HistoryEntry`
-- **Indexes, queries & caches**: `StoreIndex`, `StoreCondition`, `StoreQuery`, `IndexMap`, `IndexDiff`, `IComputedCache`
+- **Indexes, queries & caches**: `StoreIndex`, `StoreMultiValueIndex`, `StoreCondition`, `StoreQuery`, `IndexMap`, `IndexDiff`, `IComputedCache`
 - **Record diffs & hooks**: `RecordsDiff`, `createEmptyRecordsDiff`, `isRecordsDiffEmpty`, `reverseRecordsDiff`, `squashRecordDiffs`, `squashRecordDiffsMutable`, `ChangeSource`, `StoreBefore*Handler`, `StoreAfter*Handler`, `StoreOperationCompleteHandler`
 
 Both immutable `class` instances and immutable plain objects implementing `IRecord` (`readonly id` and `readonly type`) can be stored directly without serialization schemas or wrapper envelopes. Detailed API contracts, transaction rollback rules, and examples are documented in the JSDoc comments shipped with the type declarations.
@@ -90,6 +90,32 @@ console.log(enabled.readFirstRecord(undefined)?.getLineNumber()); // 15
 const selection = new Set<MarkerId>([bookmark.id, breakpoint.id]);
 store.remove([...selection]);
 console.log(enabled.readCount(undefined)); // 0
+store.dispose();
+```
+
+## Example · Find module references
+
+One file can import several modules. Use `createMultiValueIndex` to look it up by any import name. Repeated imports count once per file.
+
+```ts
+import { IncrementalContext } from '@llvkagami/incremental-value';
+import { Store, type IRecord, type RecordId } from '@llvkagami/incremental-store';
+
+interface ISourceFile extends IRecord<'file', RecordId<ISourceFile>> {
+  readonly imports: readonly string[];
+}
+
+const store = new Store<ISourceFile>(new IncrementalContext());
+const files = store.getTable('file');
+const byImport = files.createMultiValueIndex((file) => file.imports);
+const references = files.createQuery(byImport.contains('@llvkagami/event'));
+
+const id = files.createId('editor.ts');
+store.put([{ id, type: 'file', imports: ['@llvkagami/event', '@llvkagami/lifecycle'] }]);
+console.log(references.readCount(undefined)); // 1
+
+store.put([{ id, type: 'file', imports: ['@llvkagami/lifecycle'] }]);
+console.log(references.readCount(undefined)); // 0
 store.dispose();
 ```
 

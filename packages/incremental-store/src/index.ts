@@ -26,7 +26,7 @@ export {
 } from './set-utils.js';
 export type { CollectionDiff, IncrementalSetResult } from './set-utils.js';
 export { StoreCondition } from './store-condition.js';
-export { StoreIndex } from './store-index.js';
+export { StoreIndex, StoreMultiValueIndex } from './store-index.js';
 export type { IndexDiff, IndexMap } from './store-index.js';
 export { StoreQuery } from './store-query.js';
 export type {

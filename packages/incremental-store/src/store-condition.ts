@@ -5,16 +5,20 @@ import {
 } from '@llvkagami/incremental-value';
 import type { AnyRecord, IdOf } from './record.js';
 import { intersectSets } from './set-utils.js';
-import type { StoreIndex } from './store-index.js';
+import type { StoreIndex, StoreMultiValueIndex } from './store-index.js';
 import type { StoreTable } from './store-table.js';
 
-type ConditionOperator = 'equalTo' | 'notEqualTo' | 'greaterThan';
-
-interface ConditionClause<S extends AnyRecord> {
-  readonly index: StoreIndex<S, any>;
-  readonly operator: ConditionOperator;
-  readonly target: unknown;
-}
+type ConditionClause<S extends AnyRecord> =
+  | {
+      readonly index: StoreIndex<S, any>;
+      readonly operator: 'equalTo' | 'notEqualTo' | 'greaterThan';
+      readonly target: unknown;
+    }
+  | {
+      readonly index: StoreMultiValueIndex<S, any>;
+      readonly operator: 'contains';
+      readonly target: unknown;
+    };
 
 /**
  * Immutable conjunction of index predicates. A condition describes which records match.
@@ -109,10 +113,17 @@ export class StoreCondition<S extends AnyRecord> implements IEquatable<StoreCond
    * These rules also apply when evaluating indexes.
    * - Extracted `undefined` values never match `equalTo`, `notEqualTo`, or `greaterThan`.
    * - `greaterThan` matches only `number` values strictly greater than the target threshold.
+   * - `contains` matches when at least one defined key equals the target.
    */
   public matches(record: S): boolean {
     for (let i = 0; i < this._clauses.length; i++) {
       const clause = this._clauses[i];
+      if (clause.operator === 'contains') {
+        if (!clause.index._contains(record, clause.target)) {
+          return false;
+        }
+        continue;
+      }
       const actual = clause.index._extract(record);
       if (actual === undefined) {
         return false;
@@ -139,7 +150,7 @@ export class StoreCondition<S extends AnyRecord> implements IEquatable<StoreCond
   }
 
   /**
-   * Structural value equality comparing clause count, `StoreIndex` identity, operator, and target
+   * Structural value equality comparing clause count, index identity, operator, and target
    * value (`SameValueZero`).
    */
   public equals(other: StoreCondition<S>): boolean {
@@ -168,28 +179,29 @@ export class StoreCondition<S extends AnyRecord> implements IEquatable<StoreCond
    * @internal
    */
   public _validateOwner(table: StoreTable<S>): void {
-    for (const { index } of this._clauses) {
+    for (const { index, operator } of this._clauses) {
       if (index.getTable() === table) {
         continue;
       }
+      const kind = operator === 'contains' ? 'StoreMultiValueIndex' : 'StoreIndex';
       if (index.getContext() !== table.getContext()) {
         throw new Error(
-          `StoreCondition cannot use StoreIndex "${index.getName()}" belonging to a different IncrementalContext.`
+          `StoreCondition cannot use ${kind} "${index.getName()}" belonging to a different IncrementalContext.`
         );
       }
       if (index.getRecordType() !== table.getType()) {
         throw new Error(
-          `StoreCondition for record type "${table.getType()}" cannot use StoreIndex for record type "${index.getRecordType()}".`
+          `StoreCondition for record type "${table.getType()}" cannot use ${kind} for record type "${index.getRecordType()}".`
         );
       }
       throw new Error(
-        `StoreCondition cannot use StoreIndex "${index.getName()}" belonging to a different Store.`
+        `StoreCondition cannot use ${kind} "${index.getName()}" belonging to a different Store.`
       );
     }
   }
 
   /**
-   * Executes all clauses against their backing {@link StoreIndex} maps, intersecting matching ID
+   * Executes all clauses against their backing index maps, intersecting matching ID
    * sets and short-circuiting as soon as any clause matches zero records.
    *
    * Returns a fresh `Set<IdOf<S>>` owned by the caller. For an empty match-all condition (`clauses`
@@ -208,7 +220,7 @@ export class StoreCondition<S extends AnyRecord> implements IEquatable<StoreCond
       const clause = this._clauses[i];
       const indexMap = clause.index.read(reader);
 
-      if (clause.operator === 'equalTo') {
+      if (clause.operator === 'equalTo' || clause.operator === 'contains') {
         const bucket = indexMap.get(clause.target);
         if (bucket === undefined || bucket.size === 0) {
           return new Set<IdOf<S>>();

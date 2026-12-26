@@ -20,7 +20,13 @@ import {
 } from './records-diff.js';
 import { IncrementalSetConstructor, type CollectionDiff } from './set-utils.js';
 import type { StoreCondition } from './store-condition.js';
-import { StoreIndex, type IndexDiff, type IndexMap } from './store-index.js';
+import {
+  StoreIndex,
+  StoreMultiValueIndex,
+  type IndexComputation,
+  type IndexDiff,
+  type IndexMap,
+} from './store-index.js';
 import { StoreQuery } from './store-query.js';
 import type {
   StoreAfterChangeHandler,
@@ -31,6 +37,8 @@ import type {
   StoreBeforeDeleteHandler,
   StoreSideEffectsRegistry,
 } from './store-side-effects.js';
+
+type IndexEntryVisitor<S extends AnyRecord, TKey> = (key: TKey, id: IdOf<S>) => void;
 
 const ID_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-';
 
@@ -335,129 +343,203 @@ export class StoreTable<S extends AnyRecord> {
     options?: StoreQueryOptions
   ): StoreIndex<S, Exclude<TKey, undefined>> {
     type TIndexedKey = Exclude<TKey, undefined>;
+    const extract = extractor as (record: S) => TIndexedKey | undefined;
+    const compute = this._createIndexComputation<TIndexedKey>(
+      (record, visit) => {
+        const key = extract(record);
+        if (key !== undefined) {
+          visit(key, record.id);
+        }
+      },
+      (from, to, remove, add) => {
+        const previous = extract(from);
+        const next = extract(to);
+        if (!EqualityComparer.strict(previous, next)) {
+          if (previous !== undefined) {
+            remove(previous, to.id);
+          }
+          if (next !== undefined) {
+            add(next, to.id);
+          }
+        }
+      }
+    );
+    return new StoreIndex(this, extract, compute, {
+      name: options?.name ?? `index:${this._type}:${extractor.name || 'anonymous'}`,
+      historyLength: 100,
+    });
+  }
+
+  /**
+   * Creates a lazy secondary index with one entry per distinct key supplied by a record.
+   * Keep the index on the model and reuse it across reads. Each call creates an independent
+   * index owned by this table. It uses the same history and rollback rules as {@link createIndex}.
+   *
+   * The extractor must depend only on the immutable record. Return an array, a set or a fresh
+   * iterable on each call. An empty iterable or `undefined` excludes the record. Individual
+   * `undefined` entries are skipped. Keys use JavaScript `Map` equality, so duplicate values and
+   * key order have no effect on membership. Wrap a single string in an array to keep it intact.
+   *
+   * @example
+   * ```ts
+   * const files = store.getTable(SourceFile);
+   * const byImport = files.createMultiValueIndex(file => file.getImportedModuleNames());
+   * const byProject = files.createIndex(file => file.getProjectId());
+   * const usesEvent = byImport.contains('@llvkagami/event');
+   * const references = files.readRecords(usesEvent, reader);
+   * const inProject = files.createQuery(usesEvent.and(byProject.equalTo(projectId)));
+   * ```
+   */
+  public createMultiValueIndex<TKey>(
+    extractor: (record: S) => Iterable<TKey | undefined> | undefined,
+    options?: StoreQueryOptions
+  ): StoreMultiValueIndex<S, Exclude<TKey, undefined>> {
+    type TIndexedKey = Exclude<TKey, undefined>;
+    const extract = extractor as (record: S) => Iterable<TIndexedKey | undefined> | undefined;
+    const compute = this._createIndexComputation<TIndexedKey>(
+      (record, visit) => {
+        const keys = extract(record);
+        if (keys !== undefined) {
+          for (const key of keys) {
+            if (key !== undefined) {
+              visit(key, record.id);
+            }
+          }
+        }
+      },
+      (from, to, remove, add) => {
+        const previous = extract(from);
+        const next = extract(to);
+        if (previous === next) {
+          return;
+        }
+
+        // Touch only changed keys. Removing and re-adding a shared key would copy its ID set.
+        const before = previous instanceof Set ? previous : new Set(previous);
+        const after = next instanceof Set ? next : new Set(next);
+        for (const key of before) {
+          if (key !== undefined && !after.has(key)) {
+            remove(key, to.id);
+          }
+        }
+        for (const key of after) {
+          if (key !== undefined && !before.has(key)) {
+            add(key, to.id);
+          }
+        }
+      }
+    );
+    return new StoreMultiValueIndex(this, extract, compute, {
+      name: options?.name ?? `multiValueIndex:${this._type}:${extractor.name || 'anonymous'}`,
+      historyLength: 100,
+    });
+  }
+
+  private _createIndexComputation<TKey>(
+    visitKeys: (record: S, visit: IndexEntryVisitor<S, TKey>) => void,
+    visitChanges: (
+      from: S,
+      to: S,
+      remove: IndexEntryVisitor<S, TKey>,
+      add: IndexEntryVisitor<S, TKey>
+    ) => void
+  ): IndexComputation<S, TKey> {
     const recordMap = this._host._records;
     const type = this._type;
     const typeHistory = this.history();
-    const typedExtractor = extractor as (record: S) => TIndexedKey | undefined;
 
-    const buildFromScratch = (reader: IReader): Map<TIndexedKey, Set<IdOf<S>>> => {
-      // Capture `typeHistory` on initial build so subsequent evaluations receive incremental diffs.
+    const buildFromScratch = (reader: IReader): Map<TKey, Set<IdOf<S>>> => {
+      // Capture typeHistory on initial build so subsequent evaluations receive incremental diffs.
       typeHistory.read(reader);
-      const result = new Map<TIndexedKey, Set<IdOf<S>>>();
+      const result = new Map<TKey, Set<IdOf<S>>>();
+      const add: IndexEntryVisitor<S, TKey> = (key, id) => {
+        let bucket = result.get(key);
+        if (bucket === undefined) {
+          bucket = new Set<IdOf<S>>();
+          result.set(key, bucket);
+        }
+        bucket.add(id);
+      };
       for (const record of recordMap.readValues(undefined)) {
         if (record.type === type) {
-          const typedRecord = record as S;
-          const value = typedExtractor(typedRecord);
-          if (value !== undefined) {
-            let bucket = result.get(value);
-            if (bucket === undefined) {
-              bucket = new Set<IdOf<S>>();
-              result.set(value, bucket);
-            }
-            bucket.add(typedRecord.id as IdOf<S>);
-          }
+          visitKeys(record as S, add);
         }
       }
       return result;
     };
 
-    const indexName = options?.name ?? `index:${type}:${extractor.name || 'anonymous'}`;
-
-    return new StoreIndex<S, TIndexedKey>(
-      this,
-      typedExtractor,
-      (reader, prevValue) => {
-        if (ComputedValue.isUninitialized(prevValue)) {
-          return buildFromScratch(reader);
-        }
-
-        const historyDiffs = reader.readDiff(typeHistory);
-        if (historyDiffs === RESET_VALUE) {
-          return buildFromScratch(reader);
-        }
-
-        const setConstructors = new Map<TIndexedKey, IncrementalSetConstructor<IdOf<S>>>();
-        const getSetConstructor = (value: TIndexedKey): IncrementalSetConstructor<IdOf<S>> => {
-          let ctor = setConstructors.get(value);
-          if (ctor === undefined) {
-            ctor = new IncrementalSetConstructor<IdOf<S>>(prevValue.get(value) ?? new Set());
-            setConstructors.set(value, ctor);
-          }
-          return ctor;
-        };
-
-        for (let i = 0; i < historyDiffs.length; i++) {
-          const changes = historyDiffs[i];
-
-          for (const rawId in changes.added) {
-            const record = changes.added[rawId as IdOf<S>];
-            if (record.type === type) {
-              const value = typedExtractor(record);
-              if (value !== undefined) {
-                getSetConstructor(value).add(record.id as IdOf<S>);
-              }
-            }
-          }
-
-          for (const rawId in changes.updated) {
-            const [from, to] = changes.updated[rawId as IdOf<S>];
-            if (to.type === type) {
-              const prevKey = typedExtractor(from);
-              const nextKey = typedExtractor(to);
-              if (!EqualityComparer.strict(prevKey, nextKey)) {
-                if (prevKey !== undefined) {
-                  getSetConstructor(prevKey).remove(to.id as IdOf<S>);
-                }
-                if (nextKey !== undefined) {
-                  getSetConstructor(nextKey).add(to.id as IdOf<S>);
-                }
-              }
-            }
-          }
-
-          for (const rawId in changes.removed) {
-            const record = changes.removed[rawId as IdOf<S>];
-            if (record.type === type) {
-              const value = typedExtractor(record);
-              if (value !== undefined) {
-                getSetConstructor(value).remove(record.id as IdOf<S>);
-              }
-            }
-          }
-        }
-
-        let nextMap: Map<TIndexedKey, ReadonlySet<IdOf<S>>> | undefined;
-        let nextDiff: Map<TIndexedKey, CollectionDiff<IdOf<S>>> | undefined;
-
-        for (const [key, ctor] of setConstructors) {
-          const result = ctor.get();
-          if (result === undefined) {
-            continue;
-          }
-          nextMap ??= new Map(prevValue);
-          nextDiff ??= new Map();
-          if (result.value.size === 0) {
-            nextMap.delete(key);
-          } else {
-            nextMap.set(key, result.value);
-          }
-          nextDiff.set(key, result.diff);
-        }
-
-        if (nextMap !== undefined && nextDiff !== undefined) {
-          return WithDiff.of<IndexMap<S, TIndexedKey>, IndexDiff<S, TIndexedKey>>(
-            nextMap,
-            nextDiff
-          );
-        }
-
-        return prevValue;
-      },
-      {
-        name: indexName,
-        historyLength: 100,
+    return (reader, prevValue) => {
+      if (ComputedValue.isUninitialized(prevValue)) {
+        return buildFromScratch(reader);
       }
-    );
+
+      const historyDiffs = reader.readDiff(typeHistory);
+      if (historyDiffs === RESET_VALUE) {
+        return buildFromScratch(reader);
+      }
+
+      const setConstructors = new Map<TKey, IncrementalSetConstructor<IdOf<S>>>();
+      const getSetConstructor = (value: TKey): IncrementalSetConstructor<IdOf<S>> => {
+        let ctor = setConstructors.get(value);
+        if (ctor === undefined) {
+          ctor = new IncrementalSetConstructor<IdOf<S>>(prevValue.get(value) ?? new Set());
+          setConstructors.set(value, ctor);
+        }
+        return ctor;
+      };
+
+      const add: IndexEntryVisitor<S, TKey> = (key, id) => getSetConstructor(key).add(id);
+      const remove: IndexEntryVisitor<S, TKey> = (key, id) => getSetConstructor(key).remove(id);
+
+      for (let i = 0; i < historyDiffs.length; i++) {
+        const changes = historyDiffs[i];
+
+        for (const rawId in changes.added) {
+          const record = changes.added[rawId as IdOf<S>];
+          if (record.type === type) {
+            visitKeys(record, add);
+          }
+        }
+
+        for (const rawId in changes.updated) {
+          const [from, to] = changes.updated[rawId as IdOf<S>];
+          if (to.type === type) {
+            visitChanges(from, to, remove, add);
+          }
+        }
+
+        for (const rawId in changes.removed) {
+          const record = changes.removed[rawId as IdOf<S>];
+          if (record.type === type) {
+            visitKeys(record, remove);
+          }
+        }
+      }
+
+      let nextMap: Map<TKey, ReadonlySet<IdOf<S>>> | undefined;
+      let nextDiff: Map<TKey, CollectionDiff<IdOf<S>>> | undefined;
+
+      for (const [key, ctor] of setConstructors) {
+        const result = ctor.get();
+        if (result === undefined) {
+          continue;
+        }
+        nextMap ??= new Map(prevValue);
+        nextDiff ??= new Map();
+        if (result.value.size === 0) {
+          nextMap.delete(key);
+        } else {
+          nextMap.set(key, result.value);
+        }
+        nextDiff.set(key, result.diff);
+      }
+
+      if (nextMap !== undefined && nextDiff !== undefined) {
+        return WithDiff.of<IndexMap<S, TKey>, IndexDiff<S, TKey>>(nextMap, nextDiff);
+      }
+
+      return prevValue;
+    };
   }
 
   /**
