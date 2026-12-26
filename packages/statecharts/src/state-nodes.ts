@@ -7,8 +7,8 @@ import {
   type IStatechartContext,
   type IStateContext,
   type IStateEnterContext,
+  type IStateNodeOptions,
   type ITransitionOptions,
-  type StateNodeOptions,
   type TransitionKind,
   type TransitionTarget,
 } from './types.js';
@@ -127,20 +127,20 @@ export class HistoryState {
  * Finish wiring the tree before constructing its first Statechart. Successful validation
  * seals the structure and transitions for all interpreters, including after disposal.
  * Subclasses can keep shared services and override {@link _onEnter} / {@link _onExit}.
- * Keep per-interpreter data in the activation. Simple states can
- * instantiate {@link AtomicState}, {@link CompoundState}, or {@link ParallelState} directly with
- * {@link StateNodeOptions}.
+ * Keep per-interpreter data in the activation. Simple states can instantiate
+ * {@link AtomicState}, {@link CompoundState}, or {@link ParallelState} directly with
+ * {@link IStateNodeOptions}.
  */
 export abstract class AbstractStateNode<TData = unknown> {
   private readonly _id: string;
   private _parent: AbstractParentStateNode | null;
-  private readonly _createDefaultData: StateNodeOptions<TData>['createDefaultData'];
+  private readonly _createDefaultData: IStateNodeOptions<TData>['createDefaultData'];
   private readonly _hooks: IStateHooks<TData>;
   private readonly _transitions: TransitionRecord[];
   private readonly _delayedTransitions: DelayedTransitionRecord[];
   private readonly _deferredEvents: DeferredEventRecord[];
 
-  public constructor(id: string, options?: StateNodeOptions<TData>) {
+  public constructor(id: string, options?: IStateNodeOptions<TData>) {
     if (id.length === 0) {
       throw new StatechartValidationError('State id must be non-empty.');
     }
@@ -258,7 +258,10 @@ export abstract class AbstractStateNode<TData = unknown> {
 
   /**
    * Registers a state-scoped delayed (`after`) transition armed automatically upon entering this
-   * state and cancelled automatically if this state exits before the delay elapses.
+   * state. Each activation owns its timers. A committed exit cancels them.
+   * If an enclosing transaction rolls back after the deadline, an expired timer on
+   * the restored activation is scheduled with zero delay. Its guard runs again on
+   * the next scheduler turn. A throwing handler is never retried automatically.
    */
   public addDelayedTransition<TTarget = void>(
     delayMs: number | ((ctx: IStateContext<TData>) => number),
@@ -303,7 +306,7 @@ export abstract class AbstractStateNode<TData = unknown> {
   }
 
   /** @internal */
-  public _getDefaultDataFactory(): StateNodeOptions<TData>['createDefaultData'] {
+  public _getDefaultDataFactory(): IStateNodeOptions<TData>['createDefaultData'] {
     return this._createDefaultData;
   }
 
@@ -324,6 +327,7 @@ export abstract class AbstractStateNode<TData = unknown> {
 
   /**
    * Internal guard overridden by {@link FinalState} to forbid outgoing transitions.
+   * @internal
    */
   protected _assertAllowsOutgoingTransitions(): void {}
 
@@ -388,12 +392,12 @@ export abstract class AbstractStateNode<TData = unknown> {
 }
 
 /**
- * Leaf state node with no child substates. Supply a data type to require a fresh value
+ * Leaf state node with no child substates. Supply a data type to require a factory
  * on every incoming transition. Use the default `void` for states without data.
  * The interpreter owns the activation. Store long-lived services on the node itself.
  */
 export class AtomicState<TData = void> extends AbstractStateNode<TData> {
-  public constructor(id: string, options?: StateNodeOptions<TData>) {
+  public constructor(id: string, options?: IStateNodeOptions<TData>) {
     super(id, options);
   }
 }
@@ -404,10 +408,11 @@ export class AtomicState<TData = void> extends AbstractStateNode<TData> {
  * on any enclosing {@link ParallelState} once all sibling regions are completed).
  */
 export class FinalState<TData = void> extends AbstractStateNode<TData> {
-  public constructor(id: string, options?: StateNodeOptions<TData>) {
+  public constructor(id: string, options?: IStateNodeOptions<TData>) {
     super(id, options);
   }
 
+  /** @internal */
   protected override _assertAllowsOutgoingTransitions(): void {
     throw new StatechartValidationError(
       `FinalState '${this.getId()}' cannot declare outgoing transitions or deferred events.`,
@@ -422,7 +427,7 @@ export class FinalState<TData = void> extends AbstractStateNode<TData> {
 export abstract class AbstractParentStateNode<TData = unknown> extends AbstractStateNode<TData> {
   private readonly _children: AbstractStateNode[];
 
-  public constructor(id: string, options?: StateNodeOptions<TData>) {
+  public constructor(id: string, options?: IStateNodeOptions<TData>) {
     super(id, options);
     this._children = [];
   }
@@ -485,7 +490,7 @@ export class CompoundState<TData = void> extends AbstractParentStateNode<TData> 
   private _initialAction: ((ctx: IStatechartContext) => void) | undefined;
   private readonly _historyStates: HistoryState[];
 
-  public constructor(id: string, options?: StateNodeOptions<TData>) {
+  public constructor(id: string, options?: IStateNodeOptions<TData>) {
     super(id, options);
     this._initialChild = null;
     this._initialAction = undefined;
@@ -581,7 +586,7 @@ export class CompoundState<TData = void> extends AbstractParentStateNode<TData> 
  * simultaneously.
  */
 export class ParallelState<TData = void> extends AbstractParentStateNode<TData> {
-  public constructor(id: string, options?: StateNodeOptions<TData>) {
+  public constructor(id: string, options?: IStateNodeOptions<TData>) {
     super(id, options);
   }
 

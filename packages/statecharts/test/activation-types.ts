@@ -4,6 +4,8 @@ import {
   CompoundState,
   type IStateContext,
   type IStateEnterContext,
+  type IStateNodeOptions,
+  Statechart,
 } from '../src/index.js';
 
 class Down {
@@ -77,3 +79,42 @@ idle.addInternalTransition(Down, {
   // @ts-expect-error An internal transition keeps the same activation.
   createData: () => ({ origin: 0 }),
 });
+
+// No activation data or resources are available from a plain state's action.
+idle.addInternalTransition(Down, {
+  action: ctx => {
+    // @ts-expect-error Calling getData on a plain state would throw at runtime.
+    ctx.getData();
+    // @ts-expect-error Resource registration belongs to the entry hook.
+    ctx.register({ dispose: () => {} });
+  },
+});
+const optional = new AtomicState<IPress | undefined>('optional');
+idle.addTransition(Down, optional, {
+  // @ts-expect-error Undefined marks a missing factory result, even in a union.
+  createData: () => undefined,
+});
+new AtomicState<void>('plain', {
+  // @ts-expect-error Plain states cannot declare a default data factory.
+  createDefaultData: () => 1,
+});
+const options: IStateNodeOptions<IPress | null> = { createDefaultData: () => null };
+const nullable = new AtomicState('nullable', options);
+idle.addTransition(Down, nullable, { createData: () => null });
+nullable.addInternalTransition(Down, { action: ctx => ctx.getData()?.origin.toFixed() });
+
+class SessionState<T extends object> extends AtomicState<T> {
+  protected override _onEnter(ctx: IStateEnterContext<T>): void {
+    const session: T = ctx.getData();
+    Object.keys(session);
+  }
+}
+new SessionState<IDrag>('session');
+
+const chart = new Statechart({ root: tool });
+// @ts-expect-error Untracked reads also require an explicit reader argument.
+chart.readIsIn(idle);
+// @ts-expect-error Only exclusive states have one active child.
+chart.readActiveChild(dragging, undefined);
+// @ts-expect-error The configuration is an immutable snapshot.
+chart.readActiveConfiguration(undefined).clear();

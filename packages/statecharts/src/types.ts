@@ -93,8 +93,10 @@ export interface IStateContext<TData = void> extends IStatechartContext {
    * data factory and only during the callback. The interpreter never clones the result.
    * Store values that need transactional rollback in WritableValue cells belonging to
    * this chart's IncrementalContext. Ordinary object mutations remain application-owned.
+   * A plain state (the default `void`) has no callable `getData`. For typed states the
+   * factory may return `null` if declared, but `undefined` is reserved for missing data.
    */
-  getData(): TData;
+  readonly getData: [TData] extends [void] ? never : () => TData;
 
   /**
    * Returns the event being handled, including a raised or replayed event. Returns `null`
@@ -112,7 +114,16 @@ export interface IStateEnterContext<TData = void> extends IStateContext<TData> {
    * Registers a resource for this activation. An aborted entry releases it. A provisional
    * exit retains it until commit so rollback can restore the same session. Successful
    * cleanup runs before queued reactions. Stop follows the same rules. Disposing the
-   * chart permanently releases all of its resources.
+   * chart permanently releases all of its resources. A subscription can still receive
+   * synchronous events during a tentative exit. Commit-time cleanup precedes reactive
+   * history notifications, so group document writes in an explicit store transaction.
+   *
+   * @example
+   * ```ts
+   * const editing = new AtomicState('editing', {
+   *   onEnter: ctx => ctx.register(editor.onDidSave(() => chart.send(new Saved()))),
+   * });
+   * ```
    *
    * Register a disposable data object only if this activation owns it. Never register
    * a shared editor model or a resource borrowed from another activation.
@@ -120,16 +131,24 @@ export interface IStateEnterContext<TData = void> extends IStateContext<TData> {
   register<T extends IDisposable>(disposable: T): T;
 }
 
+// Undefined marks an activation with no data. Null is an explicit value.
+type ActivationData<T> = T & ({} | null);
+
 /**
  * Optional state hooks. A node is a reusable definition. Keep gesture-specific data in
  * {@link IStateContext.getData} and long-lived dependencies on the node.
  */
-export interface StateNodeOptions<TData = void> {
+export interface IStateNodeOptions<TData = void> {
   /**
    * Rebuilds data for implicit entry, such as an initial child, a parallel region, an
    * ancestor of a target, or a state restored from history. History records the active
    * configuration only. Provide this factory when those paths can reach a data state.
-   * Direct transitions use their own `createData` instead.
+   * Direct transitions use their own `createData`. The factory runs before exits
+   * and actions. Acquire resources in the entry hook.
+   *
+   * Generic type parameters are erased at runtime. If every entry is implicit and
+   * there is no factory, the interpreter detects missing data on the first getData()
+   * call. If another entry declares a factory, validation happens before entry.
    *
    * @example
    * ```ts
@@ -138,7 +157,7 @@ export interface StateNodeOptions<TData = void> {
    * });
    * ```
    */
-  readonly createDefaultData?: (ctx: IStatechartContext) => TData;
+  readonly createDefaultData?: (ctx: IStatechartContext) => ActivationData<TData>;
   /** Invoked once per activation, after the transition action. */
   readonly onEnter?: (ctx: IStateEnterContext<TData>) => void;
   /** Invoked before this activation's registered resources are disposed. */
@@ -153,11 +172,11 @@ type DataFactory<TTarget, TArgs extends unknown[]> = [TTarget] extends [void]
   ? { readonly createData?: never }
   : {
       /**
-       * Build a fresh target object from the selected source and event. Runs once after
+       * Return the target data, reusing references when appropriate. Runs once after
        * conflict resolution and before any exit hooks. Keep this side-effect free and
        * acquire resources in `onEnter`. A preempted transition never calls its factory.
        */
-      readonly createData: (...args: TArgs) => TTarget;
+      readonly createData: (...args: TArgs) => ActivationData<TTarget>;
     };
 
 /**
@@ -196,7 +215,9 @@ export type IEventlessTransitionOptions<TData = void, TTarget = void> = {
  */
 export interface IStatechartOptions {
   /**
-   * Root composite or orthogonal state node of the hierarchy.
+   * Root composite or orthogonal state node of the hierarchy. Finish registering
+   * children, transitions and history before constructing the first interpreter.
+   * Each interpreter has independent activations, timers and subscriptions.
    */
   readonly root: CompoundState<unknown> | ParallelState<unknown>;
 
@@ -214,7 +235,8 @@ export interface IStatechartOptions {
 }
 
 /**
- * Diagnostic payload emitted after a microstep executes one or more transitions.
+ * Committed initial entry or targeted transition. The payload and state lists are
+ * frozen snapshots. The original event and node identities are preserved.
  */
 export interface IStatechartStepEvent {
   /**

@@ -70,6 +70,25 @@ describe('Reusable state definitions', () => {
 });
 
 describe('Configuration snapshots', () => {
+  it('protects transition snapshots shared by listeners without freezing application events', () => {
+    const a = new AtomicState('a');
+    const b = new AtomicState('b');
+    a.addTransition(Go, b);
+    const root = new CompoundState('root').addChildren(a, b).setInitial(a);
+    const chart = new Statechart({ root });
+    chart.start();
+    const event = new Go();
+    const frozen: boolean[] = [];
+    chart.onDidTransition(step => {
+      frozen.push(Object.isFrozen(step), Object.isFrozen(step.entered), Object.isFrozen(step.exited));
+    });
+    chart.send(event);
+    expect(frozen).toEqual([true, true, true]);
+    expect(Object.isFrozen(event)).toBe(false);
+    expect(Object.isFrozen(b)).toBe(false);
+    chart.dispose();
+  });
+
   it('exposes only read operations, including during iteration and speculative reads', () => {
     const a = new AtomicState('a');
     const b = new AtomicState('b');

@@ -20,9 +20,9 @@ export type {
   IStatechartStepEvent,
   IStateContext,
   IStateEnterContext,
+  IStateNodeOptions,
   ITimerScheduler,
   ITransitionOptions,
-  StateNodeOptions,
   TransitionKind,
   TransitionTarget,
 } from './types.js';

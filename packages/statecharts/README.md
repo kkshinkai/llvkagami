@@ -82,6 +82,12 @@ preview.dispose();
 chart.dispose();
 ```
 
+## Definition and lifetime
+
+Finish wiring children, history and transitions before the first `new Statechart`.
+Successful validation seals the tree. Multiple interpreters can share it. Each owns
+its activations and resources. Use `stop()` to allow restart and `dispose()` for final cleanup.
+
 ## Reading and changing state
 
 - Pass `reader` to track a dependency and `undefined` for an untracked read. Use
@@ -90,14 +96,19 @@ chart.dispose();
   `readActivePaths` and `readActiveConfiguration` cover parallel regions.
 - Use `send` for transitions. A selected edge's `createData` can reuse immutable
   input or build a new session. Use `createDefaultData` for implicit entry and history.
+  Only data states can call `ctx.getData()`. A factory must return a defined value.
 - Exit hooks run before actions and entries. The outermost commit releases retired
   resources and reports transitions before reactive effects run. Abort restores the
   previous configuration and releases provisional resources. Only writes in the same
   incremental context roll back automatically.
 
-When migrating, replace `chart.isIn(node)` and `ctx.isIn(node)` with
+## Migration
+
+Rename `StateNodeOptions` to `IStateNodeOptions`. Replace `chart.isIn(node)` and `ctx.isIn(node)` with
 `readIsIn(node, undefined)` on the same receiver. To check whether the chart is running,
 read the root's membership. Pass a reader instead of `undefined` in a reactive computation.
+
+## Examples
 
 The [complete tool](examples/dragging.ts) separates a reusable state class from each
 drag session. Its [tests](test/dragging.test.ts) observe the preview across consecutive

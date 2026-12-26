@@ -105,9 +105,31 @@ interface EntryPlan {
  * receive the new data. State events describe committed steps, including intermediate
  * transitions invisible to a UI observing only final membership. Use `createDefaultData`
  * to rebuild data for implicit entry, including history restoration.
+ *
+ * Constructing the first interpreter seals a valid tree. Reuse that definition with
+ * other interpreters as needed. Disposing an interpreter releases its resources
+ * permanently. Use stop() when the chart may start again.
+ *
+ * @example
+ * ```ts
+ * const idle = new AtomicState('idle');
+ * const editing = new AtomicState('editing');
+ * const root = new CompoundState('tool').addChildren(idle, editing).setInitial(idle);
+ * idle.addTransition(BeginEdit, editing);
+ * editing.addTransition(FinishEdit, idle);
+ * const chart = new Statechart({ root, context });
+ * chart.start();
+ * chart.send(new BeginEdit());
+ * chart.readIsIn(editing, undefined); // true
+ * chart.dispose();
+ * ```
  */
 export class Statechart extends AbstractDisposable {
-  /** Fires for each committed change of configuration, in execution order. */
+  /**
+   * Reports the initial entry and each committed targeted microstep in execution
+   * order. Internal actions preserve the configuration. Stopping the interpreter
+   * reports individual exits through {@link onDidExitState}.
+   */
   public readonly onDidTransition: Event<IStatechartStepEvent>;
   /** Fires for each committed entry. The state may already have exited in a later microstep. */
   public readonly onDidEnterState: Event<AbstractStateNode>;
@@ -289,7 +311,11 @@ export class Statechart extends AbstractDisposable {
     return descriptor.activeChild.read(reader);
   }
 
-  /** Reads all active states including their ancestors in document order. */
+  /**
+   * Reads a runtime-immutable snapshot of active nodes including their ancestors in
+   * document order. The snapshot keeps the original node references. Use {@link readIsIn}
+   * to observe one node without subscribing to configuration changes elsewhere.
+   */
   public readActiveConfiguration(reader: IReader | undefined): ReadonlySet<AbstractStateNode> {
     return reader === undefined && this._context.isInTransaction()
       ? this._collectConfiguration(undefined)
@@ -355,7 +381,9 @@ export class Statechart extends AbstractDisposable {
 
   /**
    * Dispatches an external event. Events sent during a macrostep run in FIFO order once
-   * that step has stabilized. A throwing callback aborts the current savepoint.
+   * that step has stabilized. Input sent by a state event listener waits until all
+   * pending steps from the commit have been reported. A throwing transition handler
+   * aborts its savepoint. Input outside the running lifetime is ignored.
    */
   public send(event: object): void {
     if (this._disposed || (!this._step?.isActive() && !this.readIsIn(this._root, undefined))) {
@@ -454,7 +482,9 @@ export class Statechart extends AbstractDisposable {
   private _reportTransition(step: IStatechartStepEvent): void {
     this._step!.onDidResolve(outcome => {
       if (outcome === 'committed') {
-        this._onDidTransition.fire(step);
+        Object.freeze(step.entered);
+        Object.freeze(step.exited);
+        this._onDidTransition.fire(Object.freeze(step));
       }
     });
   }

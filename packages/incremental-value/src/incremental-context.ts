@@ -9,7 +9,8 @@ import type {
   RollbackTarget,
 } from './types.js';
 
-type TransactionOutcome = 'committed' | 'aborted';
+/** Final result reported by {@link Transaction.onDidResolve}, including any enclosing rollback. */
+export type TransactionOutcome = 'committed' | 'aborted';
 type TransactionState = 'active' | TransactionOutcome;
 
 const JOINED_TRANSACTION_SCOPE: ITransactionScope = Object.freeze({
@@ -133,9 +134,15 @@ export class Transaction implements ITransactionScope {
    * @example
    * ```ts
    * const tx = context.beginTransaction();
-   * tx.onDidResolve(outcome => {
-   *   if (outcome === 'aborted') temporaryResources.dispose();
-   * });
+   * try {
+   *   tx.onDidResolve(outcome => {
+   *     if (outcome === 'aborted') temporaryResources.dispose();
+   *   });
+   *   selectedId.set(nextId);
+   *   tx.commit();
+   * } finally {
+   *   tx.dispose();
+   * }
    * ```
    */
   public readonly onDidResolve: Event<TransactionOutcome> = (listener, thisArgs, disposables) => {
