@@ -241,13 +241,13 @@ describe('Editor bookmarks and breakpoints', () => {
     };
 
     disposables.add(
-      markers.onBeforeCreate((marker, source) => (source === 'user' ? clamp(marker) : marker))
+      markers.onWillCreate((marker, source) => (source === 'user' ? clamp(marker) : marker))
     );
     disposables.add(
-      markers.onBeforeChange((_prev, next, source) => (source === 'user' ? clamp(next) : next))
+      markers.onWillUpdate((_prev, next, source) => (source === 'user' ? clamp(next) : next))
     );
     disposables.add(
-      files.onAfterDelete((file) => {
+      files.onDidDelete((file) => {
         store.remove([...markers.readIds(byFile.equalTo(file.path), undefined)]);
       })
     );
@@ -279,5 +279,63 @@ describe('Editor bookmarks and breakpoints', () => {
     expect(new Set(Object.keys(history[0].changes.removed))).toEqual(
       new Set([file.id, bookmark.id, breakpoint.id])
     );
+  });
+
+  it('reports a removed file and its dependent breakpoint in separate passes of one commit', () => {
+    const files = store.getTable('file');
+    const markers = store.getTable(AbstractMarker);
+    const file: ISourceFile = {
+      id: files.createId('main'),
+      type: 'file',
+      path: 'Main.java',
+      lineCount: 20,
+    };
+    const breakpoint = new Breakpoint(markers.createId('run'), file.path, 12, true);
+    store.put([file, breakpoint]);
+
+    const log: string[] = [];
+    const pending: HistoryEntry<WorkspaceRecord>[] = [];
+    const committed: HistoryEntry<WorkspaceRecord>[] = [];
+    disposables.add(store.onDidChange(({ source }) => log.push(`history:${source}`)));
+    disposables.add(files.onDidDelete(() => log.push('file')));
+    disposables.add(markers.onDidDelete(() => log.push('marker')));
+    disposables.add(
+      store.onWillCommit((changes) => {
+        if (changes.removed[file.id]) {
+          store.remove([breakpoint.id]);
+        }
+      })
+    );
+    disposables.add(
+      store.onWillCommit((changes, source) => {
+        log.push(`will:${source}:${store.isInTransaction()}`);
+        pending.push({ changes, source });
+      })
+    );
+    disposables.add(
+      store.onDidCommit((entry) => {
+        log.push(`did:${entry.source}:${store.isInTransaction()}`);
+        committed.push(entry);
+      })
+    );
+
+    const tx = store.beginTransaction({ source: 'remote' });
+    try {
+      store.remove([file.id]);
+      tx.commit();
+    } finally {
+      tx.dispose();
+    }
+    expect(log).toEqual([
+      'file', 'will:remote:true', 'marker', 'will:user:true',
+      'did:remote:false', 'history:remote', 'history:user',
+    ]);
+    expect(pending[0].changes.removed).toEqual({ [file.id]: file });
+    expect(pending[1].changes.removed).toEqual({ [breakpoint.id]: breakpoint });
+    expect(committed).toHaveLength(1);
+    expect(committed[0].changes.removed).toEqual({
+      [file.id]: file,
+      [breakpoint.id]: breakpoint,
+    });
   });
 });

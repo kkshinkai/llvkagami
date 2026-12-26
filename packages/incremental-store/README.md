@@ -14,11 +14,41 @@ npm install @llvkagami/incremental-store
 - **Reactive collections**: `AtomMap`, `AtomSet`, `CollectionDiff`, `IncrementalSetConstructor`, `intersectSets`, `diffSets`
 - **Store & transactions**: `Store`, `StoreTable`, `StoreTransaction`, `StoreChangeRecorder`, `HistoryEntry`
 - **Indexes, queries & caches**: `StoreIndex`, `StoreMultiValueIndex`, `StoreCondition`, `StoreQuery`, `IndexMap`, `IndexDiff`, `IComputedCache`
-- **Record diffs & hooks**: `RecordsDiff`, `createEmptyRecordsDiff`, `isRecordsDiffEmpty`, `reverseRecordsDiff`, `squashRecordDiffs`, `squashRecordDiffsMutable`, `ChangeSource`, `StoreBefore*Handler`, `StoreAfter*Handler`, `StoreOperationCompleteHandler`
+- **Record diffs**: `RecordsDiff`, `createEmptyRecordsDiff`, `isRecordsDiffEmpty`, `reverseRecordsDiff`, `squashRecordDiffs`, `squashRecordDiffsMutable`, `ChangeSource`
 
 Both immutable `class` instances and immutable plain objects implementing `IRecord` (`readonly id` and `readonly type`) can be stored directly without serialization schemas or wrapper envelopes. Detailed API contracts, transaction rollback rules, and examples are documented in the JSDoc comments shipped with the type declarations.
 
 Use `table.readRecords(condition, reader)` for an immediate selection. Pass `undefined` as the reader for an untracked snapshot. Use `table.createQuery(condition)` to share incremental results across reads. A query also accepts a function of the reader for changing filters.
+
+## Transaction hooks
+
+| Scope | Before | After |
+| --- | --- | --- |
+| Record creation | `table.onWillCreate` | `table.onDidCreate` |
+| Record update | `table.onWillUpdate` | `table.onDidUpdate` |
+| Record deletion | `table.onWillDelete` | `table.onDidDelete` |
+| Store commit | `store.onWillCommit` | `store.onDidCommit` |
+
+Table hooks run inside the transaction. Once they settle, `onWillCommit` receives the net additions, updates and removals. Writes from this hook trigger another pass with just the new changes.
+
+Suppose the store contains a source file and a breakpoint in that file. Removing the file triggers a second pass for the breakpoint, followed by a single commit.
+
+```ts
+const cleanup = store.onWillCommit((changes, source) => {
+  if (source === 'user' && changes.removed[file.id]) {
+    store.remove([breakpoint.id]);
+  }
+});
+const audit = store.onDidCommit(({ changes }) => {
+  console.log(Object.keys(changes.removed));
+});
+
+store.remove([file.id]); // One commit includes both the file and its breakpoint.
+cleanup.dispose();
+audit.dispose();
+```
+
+`onDidCommit` reports each non-empty commit immediately. Use `onDidChange` for history grouped by source. Its optional `historyScheduler` can combine multiple commits.
 
 ## Example · Editor bookmarks and breakpoints
 

@@ -31,13 +31,13 @@ export type { IndexDiff, IndexMap } from './store-index.js';
 export { StoreQuery } from './store-query.js';
 export type {
   ChangeSource,
-  StoreAfterChangeHandler,
-  StoreAfterCreateHandler,
-  StoreAfterDeleteHandler,
-  StoreBeforeChangeHandler,
-  StoreBeforeCreateHandler,
-  StoreBeforeDeleteHandler,
-  StoreOperationCompleteHandler,
+  StoreDidCreateHandler,
+  StoreDidDeleteHandler,
+  StoreDidUpdateHandler,
+  StoreWillCommitHandler,
+  StoreWillCreateHandler,
+  StoreWillDeleteHandler,
+  StoreWillUpdateHandler,
 } from './store-side-effects.js';
 export { StoreTable } from './store-table.js';
 export type {

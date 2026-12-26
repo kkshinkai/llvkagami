@@ -285,7 +285,7 @@ function runFuzzSeed(seed: number, includeRollbacks: boolean): void {
     const bookTitleIndex = books.createIndex((b) => b.getTitle());
 
     // Referential integrity cascade: deleting an author removes their books
-    authors.onBeforeDelete((author) => {
+    authors.onWillDelete((author) => {
       const authoredBookIds = bookAuthorIdIndex.read(undefined).get(author.id);
       if (authoredBookIds !== undefined && authoredBookIds.size > 0) {
         store.remove([...authoredBookIds]);

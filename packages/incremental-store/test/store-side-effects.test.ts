@@ -5,7 +5,7 @@ import {
 } from '@llvkagami/incremental-value';
 import { DisposableStore } from '@llvkagami/lifecycle';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Store, type ChangeSource } from '../src/index.js';
+import { Store, type ChangeSource, type HistoryEntry } from '../src/index.js';
 import { ReviewComment } from './review-comment.js';
 
 describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
@@ -24,13 +24,13 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
     disposables.dispose();
   });
 
-  it('[SE1] [SE2] [SE3] [SE4] chains before* handlers, blocks updates/deletes, and isolates mid-dispatch edits', () => {
+  it('[SE1] [SE2] [SE3] [SE4] chains onWill* handlers, blocks updates/deletes, and isolates mid-dispatch edits', () => {
     const comments = store.getTable(ReviewComment);
     const id1 = comments.createId('1');
     const id2 = comments.createId('2');
 
-    disposables.add(comments.onBeforeCreate((n) => n.withPosition(n.getLine() + 10, n.getColumn())));
-    disposables.add(comments.onBeforeCreate((n) => n.withPosition(n.getLine() * 2, n.getColumn())));
+    disposables.add(comments.onWillCreate((n) => n.withPosition(n.getLine() + 10, n.getColumn())));
+    disposables.add(comments.onWillCreate((n) => n.withPosition(n.getLine() * 2, n.getColumn())));
 
     store.put([
       new ReviewComment(id1, 'Comment 1', 5, 0, true),
@@ -38,8 +38,8 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
     ]);
     expect(store.read(id1, undefined)?.getLine()).toBe(30); // (5 + 10) * 2
 
-    // beforeChange returning prev blocks update completely
-    disposables.add(comments.onBeforeChange((prev, next) => (prev.isLocked() ? prev : next)));
+    // Returning the previous record from onWillUpdate cancels the update.
+    disposables.add(comments.onWillUpdate((prev, next) => (prev.isLocked() ? prev : next)));
     const onChangeSpy = vi.fn();
     disposables.add(store.onDidChange(onChangeSpy));
 
@@ -47,9 +47,9 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
     expect(store.read(id1, undefined)?.getText()).toBe('Comment 1');
     expect(onChangeSpy).not.toHaveBeenCalled();
 
-    // beforeDelete returning false blocks only locked comments
+    // Returning false from onWillDelete protects locked comments.
     disposables.add(
-      comments.onBeforeDelete((comment) => {
+      comments.onWillDelete((comment) => {
         if (comment.isLocked()) {
           return false;
         }
@@ -63,13 +63,13 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
     // [SE1] Copy-on-write snapshot isolation during dispatch
     const calls: string[] = [];
     let subB = AbstractDisposablePlaceholder;
-    const subA = comments.onAfterCreate(() => {
+    const subA = comments.onDidCreate(() => {
       calls.push('A');
       subA.dispose();
       subB.dispose();
-      disposables.add(comments.onAfterCreate(() => calls.push('C')));
+      disposables.add(comments.onDidCreate(() => calls.push('C')));
     });
-    subB = comments.onAfterCreate(() => calls.push('B'));
+    subB = comments.onDidCreate(() => calls.push('B'));
 
     store.put([new ReviewComment(comments.createId('3'), 'N3', 0, 0)]);
     expect(calls).toEqual(['A', 'B']);
@@ -90,15 +90,17 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
       })
     );
 
-    const beforeCreate = vi.fn((n: ReviewComment) => n);
-    const afterCreate = vi.fn();
-    const opComplete = vi.fn();
-    disposables.add(comments.onBeforeCreate(beforeCreate));
-    disposables.add(comments.onAfterCreate(afterCreate));
-    disposables.add(store.onOperationComplete(opComplete));
+    const willCreate = vi.fn((n: ReviewComment) => n);
+    const didCreate = vi.fn();
+    const willCommit = vi.fn();
+    const didCommit = vi.fn();
+    disposables.add(store.onDidCommit(didCommit));
+    disposables.add(comments.onWillCreate(willCreate));
+    disposables.add(comments.onDidCreate(didCreate));
+    disposables.add(store.onWillCommit(willCommit));
 
-    // Nested `runSideEffects: false` inside enabled outer tx skips `beforeCreate` for id2,
-    // while folding `afterCreate` for both id1 and id2 into the outer commit flush (AO3)
+    // Nested `runSideEffects: false` inside enabled outer tx skips `onWillCreate` for id2,
+    // while folding `onDidCreate` for both id1 and id2 into the outer commit flush (AO3)
     const tx = store.beginTransaction();
     try {
       store.put([new ReviewComment(id1, 'One', 0, 0)]);
@@ -107,29 +109,31 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
         'Cannot begin a remote StoreTransaction while inside a user transaction.'
       );
 
-      const nestedNoBefore = store.beginTransaction({ runSideEffects: false });
+      const nestedWithoutInterceptors = store.beginTransaction({ runSideEffects: false });
       try {
         store.put([new ReviewComment(id2, 'Two', 0, 0)]);
-        nestedNoBefore.commit();
+        nestedWithoutInterceptors.commit();
       } finally {
-        nestedNoBefore.dispose();
+        nestedWithoutInterceptors.dispose();
       }
 
-      expect(afterCreate).not.toHaveBeenCalled();
+      expect(didCreate).not.toHaveBeenCalled();
       tx.commit();
     } finally {
       tx.dispose();
     }
 
     expect(observedCounts).toEqual([0, 2]);
-    expect(beforeCreate).toHaveBeenCalledTimes(1);
-    expect(afterCreate).toHaveBeenCalledTimes(2);
-    expect(opComplete).toHaveBeenCalledTimes(1);
+    expect(willCreate).toHaveBeenCalledTimes(1);
+    expect(didCreate).toHaveBeenCalledTimes(2);
+    expect(willCommit).toHaveBeenCalledTimes(1);
+    expect(Object.keys(willCommit.mock.calls[0][0].added)).toEqual([id1, id2]);
+    expect(didCommit).toHaveBeenCalledTimes(1);
 
     // Top-level `runSideEffects: false` cannot be re-enabled by nested `runSideEffects: true`
-    beforeCreate.mockClear();
-    afterCreate.mockClear();
-    opComplete.mockClear();
+    willCreate.mockClear();
+    didCreate.mockClear();
+    willCommit.mockClear();
 
     const offTx = store.beginTransaction({ runSideEffects: false });
     try {
@@ -145,19 +149,21 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
       offTx.dispose();
     }
 
-    expect(beforeCreate).not.toHaveBeenCalled();
-    expect(afterCreate).not.toHaveBeenCalled();
-    expect(opComplete).not.toHaveBeenCalled();
+    expect(willCreate).not.toHaveBeenCalled();
+    expect(didCreate).not.toHaveBeenCalled();
+    expect(willCommit).not.toHaveBeenCalled();
 
     // setSideEffectsEnabled(false) disables globally until re-enabled
     store.setSideEffectsEnabled(false);
     store.put([new ReviewComment(comments.createId('4'), 'Four', 0, 0)]);
-    expect(beforeCreate).not.toHaveBeenCalled();
-    expect(afterCreate).not.toHaveBeenCalled();
+    expect(willCreate).not.toHaveBeenCalled();
+    expect(didCreate).not.toHaveBeenCalled();
+    expect(willCommit).not.toHaveBeenCalled();
+    expect(didCommit).toHaveBeenCalledTimes(3);
     store.setSideEffectsEnabled(true);
   });
 
-  it('[AO4] [AO5] [AO6] [AO7] [AO8] deduplicates after*, guards recursion depth, settles operationComplete, and attributes remote cascades to user', () => {
+  it('[AO4] [AO5] [AO6] [AO7] [AO8] deduplicates onDid*, guards recursion depth, settles onWillCommit, and attributes remote cascades to user', () => {
     const comments = store.getTable(ReviewComment, {
       isEqual: EqualityComparer.forEquatable(),
     });
@@ -165,19 +171,27 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
     const log: string[] = [];
 
     disposables.add(
-      comments.onAfterCreate((n, source) => log.push(`create:${n.getText()}:${source}`))
+      comments.onDidCreate((n, source) => log.push(`create:${n.getText()}:${source}`))
     );
     disposables.add(
-      comments.onAfterChange((prev, next, source) =>
-        log.push(`change:${prev.getText()}->${next.getText()}:${source}`)
+      comments.onDidUpdate((prev, next, source) =>
+        log.push(`update:${prev.getText()}->${next.getText()}:${source}`)
       )
     );
     disposables.add(
-      comments.onAfterDelete((n, source) => log.push(`delete:${n.getText()}:${source}`))
+      comments.onDidDelete((n, source) => log.push(`delete:${n.getText()}:${source}`))
     );
-    disposables.add(store.onOperationComplete((source) => log.push(`complete:${source}`)));
+    const pending: HistoryEntry<ReviewComment>[] = [];
+    const committed: HistoryEntry<ReviewComment>[] = [];
+    disposables.add(store.onDidCommit((entry) => committed.push(entry)));
+    disposables.add(
+      store.onWillCommit((changes, source) => {
+        log.push(`willCommit:${source}`);
+        pending.push({ changes, source });
+      })
+    );
 
-    // Create + delete in same transaction -> no afterCreate/afterDelete, only operationComplete
+    // Create + delete in same transaction -> no onDidCreate/onDidDelete, only onWillCommit
     const tx1 = store.beginTransaction();
     try {
       store.put([new ReviewComment(id1, 'Temp', 0, 0)]);
@@ -186,10 +200,11 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
     } finally {
       tx1.dispose();
     }
-    expect(log).toEqual(['complete:user']);
+    expect(log).toEqual(['willCommit:user']);
+    expect(pending.at(-1)?.changes).toEqual({ added: {}, updated: {}, removed: {} });
     log.length = 0;
 
-    // Create + update in same transaction -> single afterCreate with final value
+    // Create + update in same transaction -> single onDidCreate with final value
     const tx2 = store.beginTransaction();
     try {
       store.put([new ReviewComment(id1, 'V1', 0, 0)]);
@@ -198,10 +213,10 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
     } finally {
       tx2.dispose();
     }
-    expect(log).toEqual(['create:V2:user', 'complete:user']);
+    expect(log).toEqual(['create:V2:user', 'willCommit:user']);
     log.length = 0;
 
-    // [AO5] Update to V3 then back to IEquatable V2 -> afterChange suppressed
+    // [AO5] Update to V3 then back to IEquatable V2 -> onDidUpdate suppressed
     const tx3 = store.beginTransaction();
     try {
       store.update(id1, (n) => n.withText('V3'));
@@ -210,13 +225,14 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
     } finally {
       tx3.dispose();
     }
-    expect(log).toEqual(['complete:user']);
+    expect(log).toEqual(['willCommit:user']);
+    expect(pending.at(-1)?.changes).toEqual({ added: {}, updated: {}, removed: {} });
     log.length = 0;
 
-    // [AO8] Remote transaction where afterCreate cascades a local modification:
+    // [AO8] Remote transaction where onDidCreate cascades a local modification:
     // 1st round receives 'remote'; cascading change & 2nd round are attributed to 'user'!
     const cascadeId = comments.createId('remote_comment');
-    const cascadeSub = comments.onAfterCreate((comment) => {
+    const cascadeSub = comments.onDidCreate((comment) => {
       if (comment.id === cascadeId) {
         store.update(cascadeId, (n) => n.withText('NormalizedLocally'));
       }
@@ -241,22 +257,26 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
 
     expect(log).toEqual([
       'create:FromPeer:remote',
-      'change:FromPeer->NormalizedLocally:user',
-      'complete:user',
+      'update:FromPeer->NormalizedLocally:user',
+      'willCommit:user',
     ]);
     expect(historySources).toEqual(['remote', 'user']);
+    expect(pending.at(-1)?.changes.added[cascadeId].getText()).toBe('NormalizedLocally');
+    expect(committed).toHaveLength(2);
+    expect(committed[1].source).toBe('remote');
+    expect(committed[1].changes).toEqual(pending.at(-1)?.changes);
 
     // [AO6] Infinite recursion throws after 100 rounds and rolls back the entire transaction!
     const loopId = comments.createId('loop');
     disposables.add(
-      comments.onAfterCreate((n) => {
+      comments.onDidCreate((n) => {
         if (n.id === loopId) {
           store.update(loopId, (curr) => curr.withPosition(curr.getLine() + 1, 0));
         }
       })
     );
     disposables.add(
-      comments.onAfterChange((_prev, next) => {
+      comments.onDidUpdate((_prev, next) => {
         if (next.id === loopId) {
           store.update(loopId, (curr) => curr.withPosition(curr.getLine() + 1, 0));
         }
@@ -267,6 +287,95 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
       'Maximum store update depth exceeded.'
     );
     expect(store.readHas(loopId, undefined)).toBe(false);
+  });
+
+  it('delivers squashed updates and table cascades without a history subscription', () => {
+    const comments = store.getTable(ReviewComment);
+    const original = new ReviewComment(comments.createId('main'), 'Original');
+    const draft = original.withText('Draft');
+    const final = original.withText('Final');
+    const reply = new ReviewComment(comments.createId('reply'), 'Reply');
+    const discarded = new ReviewComment(comments.createId('discarded'), 'Discarded');
+    store.put([original]);
+
+    const pending: HistoryEntry<ReviewComment>[] = [];
+    disposables.add(comments.onDidUpdate(() => store.put([reply])));
+    const subscription = store.onWillCommit((changes, source) => {
+      pending.push({ changes, source });
+    });
+    const tx = store.beginTransaction();
+    try {
+      store.put([draft]);
+      const nested = store.beginTransaction();
+      try {
+        store.put([discarded]);
+        store.remove([original.id]);
+      } finally {
+        nested.dispose();
+      }
+      store.put([final]);
+      expect(pending).toHaveLength(0);
+      tx.commit();
+    } finally {
+      tx.dispose();
+      subscription.dispose();
+    }
+    store.remove([reply.id]);
+    expect(pending).toEqual([{
+      changes: {
+        added: { [reply.id]: reply },
+        updated: { [original.id]: [original, final] },
+        removed: {},
+      },
+      source: 'user',
+    }]);
+  });
+
+  it('rolls back the entire transaction if a later onWillCommit pass throws', () => {
+    const comments = store.getTable(ReviewComment);
+    const draft = new ReviewComment(comments.createId('draft'), 'Draft');
+    const final = draft.withText('Final');
+    const committed = vi.fn();
+    const history = vi.fn();
+    disposables.add(store.onDidCommit(committed));
+    disposables.add(store.onDidChange(history));
+    const subscription = store.onWillCommit((changes) => {
+      if (changes.added[draft.id]) {
+        store.put([final]);
+      } else {
+        expect(changes.updated[draft.id]).toEqual([draft, final]);
+        throw new Error('Rejected review');
+      }
+    });
+    expect(() => store.put([draft])).toThrow('Rejected review');
+    expect(store.readHas(draft.id, undefined)).toBe(false);
+    expect(store.isInTransaction()).toBe(false);
+    expect(committed).not.toHaveBeenCalled();
+    expect(history).not.toHaveBeenCalled();
+
+    subscription.dispose();
+    store.put([final]);
+    expect(committed).toHaveBeenCalledTimes(1);
+    expect(history).toHaveBeenCalledTimes(1);
+  });
+
+  it('includes earlier table passes when a hook subscribes before commit', () => {
+    const comments = store.getTable(ReviewComment);
+    const draft = new ReviewComment(comments.createId('draft'), 'Draft');
+    const final = draft.withText('Final');
+    const willCommit = vi.fn();
+    const didCommit = vi.fn();
+    disposables.add(comments.onDidCreate(() => store.put([final])));
+    disposables.add(
+      comments.onDidUpdate(() => {
+        disposables.add(store.onWillCommit(willCommit));
+        disposables.add(store.onDidCommit(didCommit));
+      })
+    );
+    store.put([draft]);
+    const changes = { added: { [draft.id]: final }, updated: {}, removed: {} };
+    expect(willCommit).toHaveBeenCalledWith(changes, 'user');
+    expect(didCommit).toHaveBeenCalledWith({ changes, source: 'user' });
   });
 });
 

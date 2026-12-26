@@ -29,13 +29,13 @@ import {
 } from './store-index.js';
 import { StoreQuery } from './store-query.js';
 import type {
-  StoreAfterChangeHandler,
-  StoreAfterCreateHandler,
-  StoreAfterDeleteHandler,
-  StoreBeforeChangeHandler,
-  StoreBeforeCreateHandler,
-  StoreBeforeDeleteHandler,
+  StoreDidCreateHandler,
+  StoreDidDeleteHandler,
+  StoreDidUpdateHandler,
   StoreSideEffectsRegistry,
+  StoreWillCreateHandler,
+  StoreWillDeleteHandler,
+  StoreWillUpdateHandler,
 } from './store-side-effects.js';
 
 type IndexEntryVisitor<S extends AnyRecord, TKey> = (key: TKey, id: IdOf<S>) => void;
@@ -117,7 +117,7 @@ export interface IComputedCache<TData, S extends AnyRecord> {
 export interface StoreTableOptions<S extends AnyRecord> {
   /**
    * Optional record equality comparer used for records of type `S` across `Store.put`,
-   * `afterChange` deduplication, `RecordsDiff` squashing and query result stabilization.
+   * `onDidUpdate` deduplication, `RecordsDiff` squashing and query result stabilization.
    * Defaults to {@link EqualityComparer.strict}.
    */
   readonly isEqual?: EqualityComparer<S>;
@@ -660,49 +660,74 @@ export class StoreTable<S extends AnyRecord> {
   }
 
   /**
-   * Registers a synchronous interceptor called before a record of type `S` is created.
+   * Intercepts a new record before insertion. Return the record to store. Interceptors run
+   * in registration order and each sees the previous result. Dispose the returned subscription
+   * to remove the interceptor.
+   *
+   * @example
+   * ```ts
+   * const subscription = comments.onWillCreate((comment, source) =>
+   *   source === 'user' ? comment.withText(comment.getText().trim()) : comment
+   * );
+   * ```
    */
-  public onBeforeCreate(handler: StoreBeforeCreateHandler<S>): IDisposable {
-    return this._host._sideEffects.registerBeforeCreate(this._type, handler);
+  public onWillCreate(handler: StoreWillCreateHandler<S>): IDisposable {
+    return this._host._sideEffects.registerWillCreate(this._type, handler);
   }
 
   /**
-   * Registers a side-effect handler called during commit flush after a record of type `S` is
-   * created.
+   * Runs inside the transaction after a record is created. The handler sees the final record
+   * for this pass. A creation followed by deletion in the same pass produces no notification.
+   * Dispose the returned subscription to stop listening.
    */
-  public onAfterCreate(handler: StoreAfterCreateHandler<S>): IDisposable {
-    return this._host._sideEffects.registerAfterCreate(this._type, handler);
+  public onDidCreate(handler: StoreDidCreateHandler<S>): IDisposable {
+    return this._host._sideEffects.registerDidCreate(this._type, handler);
   }
 
   /**
-   * Registers a synchronous interceptor called before an existing record of type `S` is updated.
+   * Intercepts each proposed update. Return the next record to accept it, a replacement to
+   * adjust it, or the previous record to cancel it. Dispose the subscription to remove the hook.
+   *
+   * @example
+   * ```ts
+   * const subscription = comments.onWillUpdate((previous, next) =>
+   *   previous.isLocked() ? previous : next
+   * );
+   * ```
    */
-  public onBeforeChange(handler: StoreBeforeChangeHandler<S>): IDisposable {
-    return this._host._sideEffects.registerBeforeChange(this._type, handler);
+  public onWillUpdate(handler: StoreWillUpdateHandler<S>): IDisposable {
+    return this._host._sideEffects.registerWillUpdate(this._type, handler);
   }
 
   /**
-   * Registers a side-effect handler called during commit flush after an existing record of type `S`
-   * is updated to an unequal value.
+   * Runs inside the transaction with the original and final record for this pass. Equal values
+   * under the table's comparer are skipped. Dispose the subscription to stop listening.
    */
-  public onAfterChange(handler: StoreAfterChangeHandler<S>): IDisposable {
-    return this._host._sideEffects.registerAfterChange(this._type, handler);
+  public onDidUpdate(handler: StoreDidUpdateHandler<S>): IDisposable {
+    return this._host._sideEffects.registerDidUpdate(this._type, handler);
   }
 
   /**
-   * Registers a synchronous interceptor called before an existing record of type `S` is deleted.
-   * Return `false` to block deletion of that record.
+   * Intercepts each deletion. Return `false` to keep this record and continue processing other
+   * IDs in the same call. Dispose the subscription to remove the interceptor.
    */
-  public onBeforeDelete(handler: StoreBeforeDeleteHandler<S>): IDisposable {
-    return this._host._sideEffects.registerBeforeDelete(this._type, handler);
+  public onWillDelete(handler: StoreWillDeleteHandler<S>): IDisposable {
+    return this._host._sideEffects.registerWillDelete(this._type, handler);
   }
 
   /**
-   * Registers a side-effect handler called during commit flush after an existing record of type `S`
-   * is deleted.
+   * Runs inside the transaction with the removed record. Writes made here join the transaction
+   * and settle before `Store.onWillCommit`. Dispose the subscription to stop listening.
+   *
+   * @example
+   * ```ts
+   * const subscription = files.onDidDelete((file) => {
+   *   store.remove([...markers.readIds(byFile.equalTo(file.path), undefined)]);
+   * });
+   * ```
    */
-  public onAfterDelete(handler: StoreAfterDeleteHandler<S>): IDisposable {
-    return this._host._sideEffects.registerAfterDelete(this._type, handler);
+  public onDidDelete(handler: StoreDidDeleteHandler<S>): IDisposable {
+    return this._host._sideEffects.registerDidDelete(this._type, handler);
   }
 
   /**

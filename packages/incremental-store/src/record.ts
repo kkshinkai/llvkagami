@@ -22,7 +22,7 @@ export type RecordId<R extends IRecord<string, any> = IRecord<string, any>> = st
  * is attached to records. Callers must treat stored records as immutable values and replace records
  * with new instances on update.
  *
- * By default, `Store.put`, `RecordsDiff` squashing, and `afterChange` deduplicate records by strict
+ * By default, `Store.put`, `RecordsDiff` squashing, and `onDidUpdate` deduplicate records by strict
  * reference identity (`EqualityComparer.strict`). Register a per-table `EqualityComparer<S>` via
  * `store.getTable(recordClass, { isEqual: EqualityComparer.forEquatable() })` to enable value-based
  * deduplication across distinct instances of that record type.

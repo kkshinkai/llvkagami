@@ -227,8 +227,8 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
 
     const recorded: HistoryEntry<WorkspaceRecord>[] = [];
     disposables.add(store._addHistoryInterceptor((entry) => recorded.push(entry)));
-    const afterChange = vi.fn();
-    disposables.add(comments.onAfterChange(afterChange));
+    const didUpdate = vi.fn();
+    disposables.add(comments.onDidUpdate(didUpdate));
 
     // Repeated updates in one put record a single update from pre-put record to final record
     store.put([initial1.withText('Middle'), initial1.withText('End')]);
@@ -244,21 +244,21 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
 
     // Changed and changed back to a table-equal value within one put records nothing
     const current1 = store.read(id1, undefined)!;
-    afterChange.mockClear();
+    didUpdate.mockClear();
     store.put([current1.withText('Transient'), new ReviewComment(id1, 'End', 0, 0)]);
     expect(recorded).toHaveLength(2);
-    expect(afterChange).not.toHaveBeenCalled();
+    expect(didUpdate).not.toHaveBeenCalled();
     expect(store.read(id1, undefined)).toBe(current1);
   });
 
-  it('supports nested StoreTransaction independent savepoint rollback of data and after* hooks', () => {
+  it('supports nested StoreTransaction independent savepoint rollback of data and onDid* hooks', () => {
     const comments = store.getTable(ReviewComment);
     const idOuter = comments.createId('outer');
     const idInnerRolledBack = comments.createId('inner_aborted');
     const idInnerCommitted = comments.createId('inner_committed');
 
-    const afterCreatedIds: string[] = [];
-    disposables.add(comments.onAfterCreate((comment) => afterCreatedIds.push(comment.id)));
+    const createdIds: string[] = [];
+    disposables.add(comments.onDidCreate((comment) => createdIds.push(comment.id)));
 
     const changeEntries: HistoryEntry<WorkspaceRecord>[] = [];
     disposables.add(store.onDidChange((entry) => changeEntries.push(entry)));
@@ -289,8 +289,8 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
         innerCommitted.dispose();
       }
 
-      // No after* or onDidChange fired yet before outerTx commits
-      expect(afterCreatedIds).toEqual([]);
+      // The outer transaction still owns all pending notifications.
+      expect(createdIds).toEqual([]);
       expect(changeEntries).toEqual([]);
 
       outerTx.commit();
@@ -298,7 +298,7 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
       outerTx.dispose();
     }
 
-    expect(afterCreatedIds).toEqual([idOuter, idInnerCommitted]);
+    expect(createdIds).toEqual([idOuter, idInnerCommitted]);
     expect(changeEntries).toHaveLength(1);
     expect(Object.keys(changeEntries[0].changes.added)).toEqual([idOuter, idInnerCommitted]);
   });

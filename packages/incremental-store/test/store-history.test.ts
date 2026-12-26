@@ -92,6 +92,8 @@ describe('Store history, onDidChange, and StoreChangeRecorder (H)', () => {
     const n3 = new ReviewComment(comments.createId('3'), 'N3');
 
     const received1: { source: string; addedIds: string[] }[] = [];
+    const commits: HistoryEntry<ReviewComment>[] = [];
+    disposables.add(store.onDidCommit((entry) => commits.push(entry)));
     const sub1 = store.onDidChange((entry) => {
       received1.push({
         source: entry.source,
@@ -110,7 +112,10 @@ describe('Store history, onDidChange, and StoreChangeRecorder (H)', () => {
     }
     store.put([n3]);
 
-    // Deferred until frameEmitter fires
+    // Only history waits for the frame. Commits retain the transaction boundaries.
+    expect(commits.map((entry) => Object.keys(entry.changes.added))).toEqual([
+      [n1.id], [n2.id], [nRemote.id], [n3.id],
+    ]);
     expect(received1).toHaveLength(0);
 
     frameEmitter.fire();
@@ -159,6 +164,74 @@ describe('Store history, onDidChange, and StoreChangeRecorder (H)', () => {
     expect(finalListener).toHaveBeenCalledTimes(1);
   });
 
+  it('delivers only successful store commits when the enclosing context settles', () => {
+    const store = disposables.add(new Store<ReviewComment>(context));
+    const comments = store.getTable(ReviewComment);
+    const first = new ReviewComment(comments.createId('first'), 'First');
+    const second = new ReviewComment(comments.createId('second'), 'Second');
+    const dropped = new ReviewComment(comments.createId('dropped'), 'Dropped');
+    const commits: HistoryEntry<ReviewComment>[] = [];
+    const subscription = store.onDidCommit((entry) => commits.push(entry));
+
+    const aborted = context.beginTransaction();
+    try {
+      store.put([dropped]);
+    } finally {
+      aborted.dispose();
+    }
+    expect(commits).toHaveLength(0);
+
+    const outer = context.beginTransaction();
+    try {
+      store.put([first]);
+      const nested = context.beginTransaction();
+      try {
+        store.put([dropped]);
+      } finally {
+        nested.dispose();
+      }
+      store.put([second]);
+      expect(commits).toHaveLength(0);
+      outer.commit();
+    } finally {
+      outer.dispose();
+    }
+    subscription.dispose();
+    store.remove([first.id]);
+    expect(commits.map((entry) => Object.keys(entry.changes.added))).toEqual([
+      [first.id], [second.id],
+    ]);
+  });
+
+  it.each([true, false])('keeps writes from onDidCommit separate with history first = %s', (historyFirst) => {
+    const store = disposables.add(new Store<ReviewComment>(context));
+    const comments = store.getTable(ReviewComment);
+    const draft = new ReviewComment(comments.createId('draft'), 'Draft');
+    const final = draft.withText('Final');
+    const commits: HistoryEntry<ReviewComment>[] = [];
+    const history: HistoryEntry<ReviewComment>[] = [];
+    const recordHistory = (entry: HistoryEntry<ReviewComment>) => history.push(entry);
+    if (historyFirst) {
+      disposables.add(store.onDidChange(recordHistory));
+    }
+    disposables.add(
+      store.onDidCommit(({ changes }) => {
+        if (changes.added[draft.id]) {
+          store.put([final]);
+        }
+      })
+    );
+    disposables.add(store.onDidCommit((entry) => commits.push(entry)));
+    if (!historyFirst) {
+      disposables.add(store.onDidChange(recordHistory));
+    }
+    store.put([draft]);
+    expect(commits).toHaveLength(2);
+    expect(commits[0].changes.added[draft.id]).toBe(draft);
+    expect(commits[1].changes.updated[draft.id]).toEqual([draft, final]);
+    expect(history).toEqual(commits);
+  });
+
   it('[H7] [H9] [H11] beginChangeRecorder, applyDiff + reverseRecordsDiff undo/redo, and rollback exclusion', () => {
     const store = disposables.add(new Store<ReviewComment>(context));
     const comments = store.getTable(ReviewComment);
@@ -203,13 +276,13 @@ describe('Store history, onDidChange, and StoreChangeRecorder (H)', () => {
     expect(seenByListener[0].changes.added).toEqual({});
 
     // Undo via reverseRecordsDiff + applyDiff({ runSideEffects: false })
-    const afterCreateSpy = vi.fn();
-    disposables.add(comments.onAfterCreate(afterCreateSpy));
+    const didCreateSpy = vi.fn();
+    disposables.add(comments.onDidCreate(didCreateSpy));
 
     store.applyDiff(reverseRecordsDiff(forwardDiff), { runSideEffects: false });
     expect(store.read(id1, undefined)?.getText()).toBe('Original1');
     expect(store.read(id2, undefined)?.getText()).toBe('Original2');
-    expect(afterCreateSpy).not.toHaveBeenCalled();
+    expect(didCreateSpy).not.toHaveBeenCalled();
 
     // Redo via forwardDiff
     store.applyDiff(forwardDiff);
