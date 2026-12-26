@@ -3,6 +3,7 @@ import {
   ComputedValue,
   EqualityComparer,
   IncrementalContext,
+  WritableValue,
   type IEquatable,
 } from '@llvkagami/incremental-value';
 import { DisposableStore } from '@llvkagami/lifecycle';
@@ -13,6 +14,7 @@ import {
   type HistoryEntry,
   type IRecord,
   type RecordId,
+  type StoreQuery,
 } from '../src/index.js';
 
 class StickyNote implements IRecord<'sticky', RecordId<StickyNote>>, IEquatable<StickyNote> {
@@ -186,11 +188,11 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
   });
 
   it('[S2] [S3] [S4] [S5] put, update, remove, clear, and explicit per-table EqualityComparer deduplication', () => {
-    const stickies = store.table(StickyNote, {
+    const stickies = store.getTable(StickyNote, {
       isEqual: EqualityComparer.forEquatable(),
     });
     expect(() =>
-      store.table(StickyNote, { isEqual: (a, b) => a.id === b.id })
+      store.getTable(StickyNote, { isEqual: (a, b) => a.id === b.id })
     ).toThrow('already configured with a different isEqual comparer');
 
     const id1 = stickies.createId('1');
@@ -213,7 +215,7 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
     expect(store.read(id1, undefined)).toBe(n1);
 
     // Without table-level `isEqual`, Arrow defaults to strict reference equality
-    const arrows = store.table(Arrow);
+    const arrows = store.getTable(Arrow);
     const arrowId = arrows.createId('a1');
     const a1 = new Arrow(arrowId, id1, id2);
     const a1Clone = new Arrow(arrowId, id1, id2);
@@ -248,7 +250,7 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
   });
 
   it('[S6] [S11] tracked read(id, reader) vs untracked read(id, undefined), and non-capturing put/remove', () => {
-    const stickies = store.table(StickyNote);
+    const stickies = store.getTable(StickyNote);
     const id1 = stickies.createId('1');
     const id2 = stickies.createId('2');
     store.put([new StickyNote(id1, 'One', 0, 0), new StickyNote(id2, 'Two', 0, 0)]);
@@ -292,7 +294,7 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
   });
 
   it('[S12] folds repeated IDs within a single put call', () => {
-    const stickies = store.table(StickyNote, {
+    const stickies = store.getTable(StickyNote, {
       isEqual: EqualityComparer.forEquatable(),
     });
     const id1 = stickies.createId('1');
@@ -327,7 +329,7 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
   });
 
   it('supports nested StoreTransaction independent savepoint rollback of data and after* hooks', () => {
-    const stickies = store.table(StickyNote);
+    const stickies = store.getTable(StickyNote);
     const idOuter = stickies.createId('outer');
     const idInnerRolledBack = stickies.createId('inner_aborted');
     const idInnerCommitted = stickies.createId('inner_committed');
@@ -378,9 +380,55 @@ describe('Store: reading, writing, transactions, and caches (S, CC)', () => {
     expect(Object.keys(changeEntries[0].changes.added)).toEqual([idOuter, idInnerCommitted]);
   });
 
+  it('keeps outgoing arrows stable when another note gains an arrow', () => {
+    const notes = store.getTable(StickyNote);
+    const arrows = store.getTable(Arrow);
+    const bySource = arrows.createIndex((arrow) => arrow.getFromId());
+    const byTarget = arrows.createIndex((arrow) => arrow.getToId());
+    const a = new StickyNote(notes.createId('a'), 'Idea', 0, 0);
+    const b = new StickyNote(notes.createId('b'), 'Plan', 300, 0);
+    const c = new StickyNote(notes.createId('c'), 'Research', 0, 200);
+    const ab = new Arrow(arrows.createId('ab'), a.id, b.id);
+    const ac = new Arrow(arrows.createId('ac'), a.id, c.id);
+    const bc = new Arrow(arrows.createId('bc'), b.id, c.id);
+    store.put([a, b, c, ab, ac]);
+
+    const between = bySource.equalTo(a.id).and(byTarget.equalTo(b.id));
+    expect(arrows.readRecords(between, undefined)).toEqual([ab]);
+    expect(arrows.readFirstRecord(between, undefined)).toBe(ab);
+
+    const selectedId = new WritableValue(context, a.id);
+    const outgoing: StoreQuery<Arrow> = arrows.createQuery((reader) =>
+      bySource.equalTo(selectedId.read(reader))
+    );
+    const renders: (readonly Arrow[])[] = [];
+    disposables.add(
+      new Autorun(context, (reader) => {
+        renders.push(outgoing.readRecords(reader));
+      })
+    );
+    expect(new Set(renders[0])).toEqual(new Set([ab, ac]));
+    expect(outgoing.readCount(undefined)).toBe(2);
+
+    store.put([bc]);
+    expect(renders).toHaveLength(1);
+    expect(outgoing.readRecords(undefined)).toBe(renders[0]);
+
+    store.remove([ac.id]);
+    expect(renders[1]).toEqual([ab]);
+    selectedId.set(b.id);
+    expect(renders[2]).toEqual([bc]);
+    expect(outgoing.readFirstRecord(undefined)).toBe(bc);
+    expect(outgoing.readIds(undefined)).toEqual(new Set([bc.id]));
+    selectedId.set(c.id);
+    expect(renders[3]).toEqual([]);
+    expect(outgoing.readFirstRecord(undefined)).toBeUndefined();
+    expect(outgoing.readCount(undefined)).toBe(0);
+  });
+
   it('[CC1] [CC2] [CC3] [CC5] [CC6] createComputedCache and createCache handle cross-record reads and delete/recreate', () => {
-    const stickies = store.table(StickyNote);
-    const arrows = store.table(Arrow);
+    const stickies = store.getTable(StickyNote);
+    const arrows = store.getTable(Arrow);
 
     const n1Id = stickies.createId('n1');
     const n2Id = stickies.createId('n2');

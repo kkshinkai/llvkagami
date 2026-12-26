@@ -390,15 +390,15 @@ export class StoreChangeRecorder<R extends AnyRecord> implements IDisposable {
  *
  * Supports both immutable `class` entities and immutable plain-object records implementing
  * {@link IRecord} directly without serialization schemas or wrapper envelopes. Obtain strongly
- * typed single-entity views via {@link table} (`store.table(RecordClass)` or
- * `store.table<PlainRecord>('type')`) for secondary indexes, conjunctive queries, typed lifecycle
+ * typed single-entity views via {@link getTable} (`store.getTable(RecordClass)` or
+ * `store.getTable<PlainRecord>('type')`) for secondary indexes, conjunctive queries, typed lifecycle
  * hooks, and per-record derived caches.
  *
  * @example
  * ```ts
  * const context = new IncrementalContext();
  * const store = new Store<StickyNote | Arrow>(context);
- * const stickies = store.table(StickyNote);
+ * const stickies = store.getTable(StickyNote);
  *
  * const noteId = stickies.createId('welcome');
  * store.put([new StickyNote(noteId, 'Hello', 100, 120)]);
@@ -614,18 +614,18 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
    * Returns the cached {@link StoreTable} view for an immutable record class carrying
    * `static readonly type`.
    */
-  public table<S extends R>(
+  public getTable<S extends R>(
     recordClass: RecordClass<S>,
     options?: StoreTableOptions<S>
   ): StoreTable<S>;
   /**
    * Returns the cached {@link StoreTable} view for records matching discriminator `type`.
    */
-  public table<S extends R>(
+  public getTable<S extends R>(
     type: S['type'],
     options?: StoreTableOptions<S>
   ): StoreTable<S>;
-  public table<S extends R>(
+  public getTable<S extends R>(
     target: RecordClass<S> | S['type'],
     options?: StoreTableOptions<S>
   ): StoreTable<S> {
@@ -670,8 +670,8 @@ export class Store<R extends AnyRecord = AnyRecord> extends AbstractDisposable {
    * Inserts new records and updates existing records atomically.
    *
    * - Runs `beforeCreate` / `beforeChange` interceptors when side effects are active.
-   * - Skips records whose resulting value equals the currently stored record (`===`, `Object.is`,
-   *   or `IEquatable.equals`) without advancing history or firing `afterChange`.
+   * - Skips records equal to the stored value under the table's comparer (strict reference
+   *   identity by default) without advancing history or firing `afterChange`.
    * - Folds duplicate IDs appearing within the same `records` array into a single history entry.
    */
   public put(records: readonly R[]): void {

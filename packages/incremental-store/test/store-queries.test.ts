@@ -1,4 +1,6 @@
 import {
+  Autorun,
+  ComputedValue,
   EMPTY_ARRAY,
   EqualityComparer,
   IncrementalContext,
@@ -7,10 +9,10 @@ import {
   type IEquatable,
 } from '@llvkagami/incremental-value';
 import { DisposableStore } from '@llvkagami/lifecycle';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   Store,
-  StoreQuery,
+  StoreCondition,
   type IRecord,
   type RecordId,
 } from '../src/index.js';
@@ -91,7 +93,7 @@ interface DocRecord extends IRecord<'doc', RecordId<DocRecord>> {
 
 type TestRecord = StickyNote | DocRecord;
 
-describe('StoreTable: history, StoreIndex, StoreQuery, ids, records, record, exec (QH, QI, QQ, QE)', () => {
+describe('StoreTable history, indexes, conditions and queries (QH, QI, QQ, QE)', () => {
   let context: IncrementalContext;
   let store: Store<TestRecord>;
   let disposables: DisposableStore;
@@ -108,12 +110,12 @@ describe('StoreTable: history, StoreIndex, StoreQuery, ids, records, record, exe
   });
 
   it('[QH1] [QH2] [QH3] table.history() caches per type, isolates types, and cancels round-trip windows', () => {
-    const stickies = store.table(StickyNote, {
+    const stickies = store.getTable(StickyNote, {
       isEqual: EqualityComparer.forEquatable(),
     });
-    const docs = store.table<DocRecord>('doc');
+    const docs = store.getTable<DocRecord>('doc');
 
-    expect(store.table(StickyNote)).toBe(stickies);
+    expect(store.getTable(StickyNote)).toBe(stickies);
     expect(stickies.history()).toBe(stickies.history());
 
     const n1 = new StickyNote(stickies.createId('1'), 'Hello', 'yellow', 10);
@@ -149,16 +151,16 @@ describe('StoreTable: history, StoreIndex, StoreQuery, ids, records, record, exe
   });
 
   it('[QI1] [QI3] [QI4] StoreIndex indexes private class getters and nested objects, omits undefined, and emits IndexDiffs', () => {
-    const stickies = store.table(StickyNote);
-    const docs = store.table<DocRecord>('doc');
+    const stickies = store.getTable(StickyNote);
+    const docs = store.getTable<DocRecord>('doc');
 
     const n1 = new StickyNote(stickies.createId('1'), 'A', 'yellow', 10, 'urgent');
     const n2 = new StickyNote(stickies.createId('2'), 'B', 'yellow', 50); // tag is undefined
     const n3 = new StickyNote(stickies.createId('3'), 'C', 'blue', 100, 'backlog');
     store.put([n1, n2, n3]);
 
-    const byColor = stickies.index((n) => n.getColor());
-    const byTag = stickies.index((n) => n.getTag());
+    const byColor = stickies.createIndex((n) => n.getColor());
+    const byTag = stickies.createIndex((n) => n.getTag());
 
     expect(byColor.read(undefined).get('yellow')).toEqual(new Set([n1.id, n2.id]));
     expect(byColor.read(undefined).get('blue')).toEqual(new Set([n3.id]));
@@ -203,91 +205,241 @@ describe('StoreTable: history, StoreIndex, StoreQuery, ids, records, record, exe
     };
     store.put([d1, d2]);
 
-    const byRegion = docs.index((d) => d.metadata.extras?.region);
+    const byRegion = docs.createIndex((d) => d.metadata.extras?.region);
     expect(byRegion.read(undefined).get('eu')).toEqual(new Set([d1.id]));
     expect(byRegion.read(undefined).size).toBe(1);
   });
 
-  it('[QE1] [QE2] [QE4] [QE5] [QQ1] [QQ2] [QQ3] [QQ4] [QQ5] StoreQuery eq/neq/gt/and agrees with matches() and drives reactive queries', () => {
-    const stickies = store.table(StickyNote);
-    const byColor = stickies.index((n) => n.getColor());
-    const byX = stickies.index((n) => n.getX());
-    const byTag = stickies.index((n) => n.getTag());
+  it('[QE1] [QE2] [QE4] [QE5] [QQ1] [QQ2] [QQ3] [QQ4] [QQ5] conditions agree with matches() and drive reactive queries', () => {
+    const stickies = store.getTable(StickyNote);
+    const byColor = stickies.createIndex((n) => n.getColor());
+    const byX = stickies.createIndex((n) => n.getX());
+    const byTag = stickies.createIndex((n) => n.getTag());
 
     const n1 = new StickyNote(stickies.createId('1'), 'N1', 'yellow', 50, 'todo');
     const n2 = new StickyNote(stickies.createId('2'), 'N2', 'yellow', 250, 'done');
     const n3 = new StickyNote(stickies.createId('3'), 'N3', 'blue', 300); // tag undefined
     store.put([n1, n2, n3]);
 
-    // [QE1] `neq` excludes records where extracted value is `undefined`, matching the index
-    const notDoneQuery = byTag.neq('done');
-    expect(notDoneQuery.matches(n1)).toBe(true);
-    expect(notDoneQuery.matches(n2)).toBe(false);
-    expect(notDoneQuery.matches(n3)).toBe(false);
-    expect(stickies.exec(notDoneQuery)).toEqual([n1]);
+    // [QE1] `notEqualTo` excludes records where extracted value is `undefined`, matching the index
+    const notDone = byTag.notEqualTo('done');
+    expect(notDone.matches(n1)).toBe(true);
+    expect(notDone.matches(n2)).toBe(false);
+    expect(notDone.matches(n3)).toBe(false);
+    expect(stickies.readRecords(notDone, undefined)).toEqual([n1]);
 
-    // [QE2] [QE5] Conjunctive `and` query combining eq + gt + neq
-    const rightYellowNotTodo = StoreQuery.and(
-      byColor.eq('yellow'),
-      byX.gt(100),
-      byTag.neq('todo')
+    // [QE2] [QE5] Combine equality, range and exclusion predicates.
+    const rightYellowNotTodo = StoreCondition.and(
+      byColor.equalTo('yellow'),
+      byX.greaterThan(100),
+      byTag.notEqualTo('todo')
     );
-    expect(stickies.exec(rightYellowNotTodo)).toEqual([n2]);
-    expect(stickies.exec(byColor.eq('pink'))).toBe(EMPTY_ARRAY);
-    expect(stickies.exec(StoreQuery.all())).toHaveLength(3);
+    expect(stickies.readRecords(rightYellowNotTodo, undefined)).toEqual([n2]);
+    expect(stickies.readRecords(byColor.equalTo('pink'), undefined)).toBe(EMPTY_ARRAY);
+    expect(stickies.readRecords(StoreCondition.all(), undefined)).toHaveLength(3);
 
     // [QQ2] Dynamic reactive query parameter with IEquatable query deduplication
     const minX = new WritableValue(context, 100);
     const activeColor = new WritableValue<NoteColor>(context, 'yellow');
 
     let queryBuildCount = 0;
-    const matchingIds = stickies.ids((reader) => {
+    const matching = stickies.createQuery((reader) => {
       queryBuildCount++;
-      return byColor.eq(activeColor.read(reader)).and(byX.gt(minX.read(reader)));
+      return byColor.equalTo(activeColor.read(reader)).and(byX.greaterThan(minX.read(reader)));
     });
-    const matchingRecords = stickies.records((reader) =>
-      byColor.eq(activeColor.read(reader)).and(byX.gt(minX.read(reader)))
-    );
-    const firstRecord = stickies.record((reader) => byColor.eq(activeColor.read(reader)));
 
-    expect(matchingIds.read(undefined)).toEqual(new Set([n2.id]));
-    expect(matchingRecords.read(undefined)).toEqual([n2]);
-    expect(firstRecord.read(undefined)?.getColor()).toBe('yellow');
+    expect(matching.readIds(undefined)).toEqual(new Set([n2.id]));
+    expect(matching.readRecords(undefined)).toEqual([n2]);
+    expect(matching.readFirstRecord(undefined)).toBe(n2);
+    expect(matching.readCount(undefined)).toBe(1);
+    expect(queryBuildCount).toBe(1);
 
-    // Updating non-indexed `text` on matching record n2 keeps `matchingIds` Set reference unchanged
-    // ([QQ3]) while updating `matchingRecords` array with the updated StickyNote ([QQ4])!
-    const setBeforeTextEdit = matchingIds.read(undefined);
+    // [QQ3] [QQ4] Text edits replace matching records but preserve membership.
+    const setBeforeTextEdit = matching.readIds(undefined);
     store.update(n2.id, (n) => n.withText('N2-renamed'));
-    expect(matchingIds.read(undefined)).toBe(setBeforeTextEdit);
-    expect(matchingRecords.read(undefined)[0].getText()).toBe('N2-renamed');
+    expect(matching.readIds(undefined)).toBe(setBeforeTextEdit);
+    expect(matching.readRecords(undefined)[0].getText()).toBe('N2-renamed');
 
     // Changing reactive query threshold rebuilds with accurate CollectionDiff
     const revBeforeParam = context.getRevision();
     minX.set(0);
-    expect(matchingIds.read(undefined)).toEqual(new Set([n1.id, n2.id]));
-    const idDiffs = matchingIds.getDiffSince(revBeforeParam);
+    expect(matching.readIds(undefined)).toEqual(new Set([n1.id, n2.id]));
+    const idDiffs = matching.getIdHistory().getDiffSince(revBeforeParam);
     expect(idDiffs).toEqual([{ added: new Set([n1.id]) }]);
 
-    // IEquatable query deduplication: if a computed intermediate produces an equivalent StoreQuery,
-    // downstream `ids` does not rebuild unnecessarily
+    // Equivalent conditions preserve the matching set even when their inputs change.
     const clampThreshold = new WritableValue(context, -10);
-    const clampedQueryIds = stickies.ids((reader) =>
-      byX.gt(Math.max(0, clampThreshold.read(reader)))
+    const clampedQuery = stickies.createQuery((reader) =>
+      byX.greaterThan(Math.max(0, clampThreshold.read(reader)))
     );
-    const clampedSet1 = clampedQueryIds.read(undefined);
-    clampThreshold.set(-5); // Math.max(0, -5) is still 0 -> StoreQuery.equals returns true!
-    expect(clampedQueryIds.read(undefined)).toBe(clampedSet1);
-    expect(queryBuildCount).toBeGreaterThan(0);
+    const clampedSet1 = clampedQuery.readIds(undefined);
+    clampThreshold.set(-5); // Math.max(0, -5) is still 0 -> StoreCondition.equals returns true!
+    expect(clampedQuery.readIds(undefined)).toBe(clampedSet1);
+    expect(queryBuildCount).toBe(2);
+  });
+
+  it('tracks empty buckets and matching records only when the caller supplies a reader', () => {
+    const notes = store.getTable(StickyNote);
+    const byColor = notes.createIndex((note) => note.getColor());
+    const yellow = byColor.equalTo('yellow');
+    const snapshots: string[][] = [];
+    const counts: number[] = [];
+    const first: (string | undefined)[] = [];
+    const untracked = new ComputedValue(context, () => notes.readRecords(yellow, undefined));
+    expect(untracked.read(undefined)).toBe(EMPTY_ARRAY);
+
+    disposables.add(
+      new Autorun(context, (reader) => {
+        snapshots.push(notes.readRecords(yellow, reader).map((note) => note.getText()));
+      })
+    );
+    disposables.add(
+      new Autorun(context, (reader) => {
+        counts.push(notes.readIds(yellow, reader).size);
+      })
+    );
+    disposables.add(
+      new Autorun(context, (reader) => {
+        first.push(notes.readFirstRecord(yellow, reader)?.getText());
+      })
+    );
+    const note = new StickyNote(notes.createId('1'), 'A', 'yellow', 0);
+    const other = new StickyNote(notes.createId('2'), 'B', 'blue', 0);
+    store.put([note, other]);
+    store.put([other.withText('B2')]);
+    store.put([note.withText('A2')]);
+    store.remove([note.id]);
+    expect(snapshots).toEqual([[], ['A'], ['A2'], []]);
+    expect(first).toEqual([undefined, 'A', 'A2', undefined]);
+    expect(counts).toEqual([0, 1, 0]);
+
+    store.put([note]);
+    expect(untracked.read(undefined)).toBe(EMPTY_ARRAY);
+    expect(notes.readRecords(yellow, undefined)).toEqual([note]);
+  });
+
+  it('shares full-table reads and preserves membership across edits and unrelated writes', () => {
+    const notes = store.getTable(StickyNote);
+    const docs = store.getTable<DocRecord>('doc');
+    const note = new StickyNote(notes.createId('1'), 'A', 'yellow', 0);
+    store.put([note]);
+    const ids = notes.readAllIds(undefined);
+    const records = notes.readAllRecords(undefined);
+    const all = StoreCondition.all<StickyNote>();
+    expect(notes.readIds(all, undefined)).toBe(ids);
+    expect(notes.readRecords(all, undefined)).toBe(records);
+    expect(notes.readFirstRecord(all, undefined)).toBe(note);
+    store.put([{ type: 'doc', id: docs.createId('1'), title: 'D', metadata: {} }]);
+    expect(notes.readAllRecords(undefined)).toBe(records);
+    const edited = note.withText('A2');
+    store.put([edited]);
+    expect(notes.readAllIds(undefined)).toBe(ids);
+    expect(notes.readAllRecords(undefined)).toEqual([edited]);
+    expect(records).toEqual([note]);
+    store.remove([note.id]);
+    expect(notes.readAllRecords(undefined)).toBe(EMPTY_ARRAY);
+    expect(notes.readAllIds(undefined).size).toBe(0);
+    expect(notes.readFirstRecord(all, undefined)).toBeUndefined();
+  });
+
+  it('rebuilds a dynamic selection when a filter is cleared and restores it on rollback', () => {
+    const notes = store.getTable(StickyNote);
+    const byColor = notes.createIndex((note) => note.getColor());
+    const yellow = new StickyNote(notes.createId('1'), 'A', 'yellow', 0);
+    const blue = new StickyNote(notes.createId('2'), 'B', 'blue', 0);
+    store.put([yellow, blue]);
+    const filter = new WritableValue<NoteColor | undefined>(context, 'yellow');
+    const query = notes.createQuery((reader) => {
+      const color = filter.read(reader);
+      return color === undefined ? undefined : byColor.equalTo(color);
+    });
+    expect(query.readRecords(undefined)).toEqual([yellow]);
+    const tx = store.beginTransaction();
+    try {
+      filter.set(undefined);
+      expect(query.readCount(undefined)).toBe(2);
+      expect(query.readIds(undefined)).toEqual(notes.readAllIds(undefined));
+      store.remove([yellow.id]);
+      expect(query.readRecords(undefined)).toEqual([blue]);
+      expect(query.readFirstRecord(undefined)).toBe(blue);
+      tx.abort();
+    } finally {
+      tx.dispose();
+    }
+    expect(query.readIds(undefined)).toEqual(new Set([yellow.id]));
+    expect(query.readRecords(undefined)).toEqual([yellow]);
+    expect(query.readCount(undefined)).toBe(1);
+    expect(query.readFirstRecord(undefined)).toBe(yellow);
+    expect(notes.readAllIds(undefined)).toEqual(new Set([yellow.id, blue.id]));
+  });
+
+  it('isolates count and first-record observers from unrelated changes to a fixed selection', () => {
+    const notes = store.getTable(StickyNote);
+    const byColor = notes.createIndex((note) => note.getColor());
+    const query = notes.createQuery(byColor.equalTo('yellow'));
+    const original = new StickyNote(notes.createId('1'), 'A', 'yellow', 0);
+    const other = new StickyNote(notes.createId('2'), 'B', 'blue', 0);
+    store.put([original, other]);
+    const counts: number[] = [];
+    const first: (StickyNote | undefined)[] = [];
+    disposables.add(
+      new Autorun(context, (reader) => {
+        counts.push(query.readCount(reader));
+      })
+    );
+    disposables.add(
+      new Autorun(context, (reader) => {
+        first.push(query.readFirstRecord(reader));
+      })
+    );
+
+    const replacement = other.withColor('yellow');
+    store.put([original.withColor('blue'), replacement]);
+    expect(counts).toEqual([1]);
+    expect(first).toEqual([original, replacement]);
+    store.put([original]);
+    store.put([original.withText('A2')]);
+    expect(first).toEqual([original, replacement]);
+    expect(counts).toEqual([1, 2]);
+    expect(query.readFirstRecord(undefined)).toBe(query.readRecords(undefined)[0]);
+  });
+
+  it('rejects foreign indexes even when two stores share a context, record type and ID', () => {
+    const other = disposables.add(new Store<TestRecord>(context));
+    const a = store.getTable(StickyNote);
+    const b = other.getTable(StickyNote);
+    const id = a.createId('shared');
+    const yellow = new StickyNote(id, 'A', 'yellow', 0);
+    const blue = new StickyNote(id, 'B', 'blue', 0);
+    store.put([yellow]);
+    other.put([blue]);
+    const foreign = a.createIndex((note) => note.getColor()).equalTo('yellow');
+    const byColor = b.createIndex((note) => note.getColor());
+    const local = byColor.equalTo('blue');
+    expect(b.readRecords(local, undefined)).toEqual([blue]);
+    expect(() => b.readRecords(foreign, undefined)).toThrow('different Store');
+    expect(() => b.readIds(foreign, undefined)).toThrow('different Store');
+    expect(() => b.readFirstRecord(foreign, undefined)).toThrow('different Store');
+    expect(() => b.createQuery(foreign)).toThrow('different Store');
+    const emptyFirst = byColor.equalTo('pink').and(foreign);
+    expect(() => b.readRecords(emptyFirst, undefined)).toThrow('different Store');
+
+    const useForeign = new WritableValue(context, false);
+    const dynamic = b.createQuery((reader) => (useForeign.read(reader) ? foreign : local));
+    expect(dynamic.readRecords(undefined)).toEqual([blue]);
+    useForeign.set(true);
+    expect(() => dynamic.readRecords(undefined)).toThrow('different Store');
+    useForeign.set(false);
+    expect(dynamic.readRecords(undefined)).toEqual([blue]);
   });
 
   it('[QH4] rebuilds StoreIndex and ids cleanly after reading inside a transaction that later rolls back', () => {
-    const stickies = store.table(StickyNote);
+    const stickies = store.getTable(StickyNote);
     const n1 = new StickyNote(stickies.createId('1'), 'Base', 'yellow', 10);
     store.put([n1]);
 
     const stickyHistory = stickies.history();
-    const allIds = stickies.ids();
-    const byColor = stickies.index((n) => n.getColor());
+    const byColor = stickies.createIndex((n) => n.getColor());
 
     const historyValues = [stickyHistory.read(undefined)];
     let storeVersionInsideAbortedTx = -1;
@@ -298,7 +450,7 @@ describe('StoreTable: history, StoreIndex, StoreQuery, ids, records, record, exe
       store.put([phantom]);
       // Read index, ids, and history MID-TRANSACTION before aborting!
       historyValues.push(stickyHistory.read(undefined));
-      expect(allIds.read(undefined)).toEqual(new Set([n1.id, phantom.id]));
+      expect(stickies.readAllIds(undefined)).toEqual(new Set([n1.id, phantom.id]));
       expect(byColor.read(undefined).get('yellow')).toEqual(new Set([n1.id, phantom.id]));
       storeVersionInsideAbortedTx = store.getHistory().read(undefined);
       tx.abort();
@@ -319,15 +471,15 @@ describe('StoreTable: history, StoreIndex, StoreQuery, ids, records, record, exe
     expect(historyValues[1]).toBeGreaterThan(historyValues[0]);
     expect(historyValues[2]).toBeGreaterThan(historyValues[1]);
 
-    expect(allIds.read(undefined)).toEqual(new Set([n1.id, real.id]));
+    expect(stickies.readAllIds(undefined)).toEqual(new Set([n1.id, real.id]));
     expect(byColor.read(undefined).get('yellow')).toEqual(new Set([n1.id]));
     expect(byColor.read(undefined).get('blue')).toEqual(new Set([real.id]));
 
     // Subsequent incremental updates continue working after the reset rebuild
     const real2 = new StickyNote(stickies.createId('real2'), 'Real2', 'blue', 40);
     store.put([real2]);
-    expect(allIds.read(undefined)).toEqual(new Set([n1.id, real.id, real2.id]));
+    expect(stickies.readAllIds(undefined)).toEqual(new Set([n1.id, real.id, real2.id]));
     expect(byColor.read(undefined).get('blue')).toEqual(new Set([real.id, real2.id]));
-    expect(vi.isMockFunction(stickies.exec)).toBe(false);
+    expect(stickies.readIds(byColor.equalTo('blue'), undefined)).toEqual(new Set([real.id, real2.id]));
   });
 });

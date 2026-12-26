@@ -130,15 +130,15 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
   });
 
   it('runs end-to-end Mini Sticky-Note + Arrow Board grid snapping and cascade deletion', () => {
-    const stickies = store.table(StickyNote);
-    const arrows = store.table(Arrow);
-    const gridTable = store.table<GridConfig>('grid_config');
+    const stickies = store.getTable(StickyNote);
+    const arrows = store.getTable(Arrow);
+    const gridTable = store.getTable<GridConfig>('grid_config');
 
     const gridId = gridTable.createId('default');
     store.put([{ id: gridId, type: 'grid_config', cellSize: 20, snapEnabled: true }]);
 
-    const arrowsByFrom = arrows.index((a) => a.getFromId());
-    const arrowsByTo = arrows.index((a) => a.getToId());
+    const arrowsByFrom = arrows.createIndex((a) => a.getFromId());
+    const arrowsByTo = arrows.createIndex((a) => a.getToId());
 
     const snapNote = (note: StickyNote): StickyNote => {
       const cfg = store.read(gridId, undefined);
@@ -204,7 +204,7 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
   });
 
   it('[SE1] [SE2] [SE3] [SE4] chains before* handlers, blocks updates/deletes, and isolates mid-dispatch edits', () => {
-    const stickies = store.table(StickyNote);
+    const stickies = store.getTable(StickyNote);
     const id1 = stickies.createId('1');
     const id2 = stickies.createId('2');
 
@@ -255,15 +255,14 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
   });
 
   it('[AO1] [AO2] [AO3] [SE6] batches effects, forbids remote inside user tx, and enforces runSideEffects nesting', () => {
-    const stickies = store.table(StickyNote);
+    const stickies = store.getTable(StickyNote);
     const id1 = stickies.createId('1');
     const id2 = stickies.createId('2');
 
     const observedCounts: number[] = [];
-    const allNotes = stickies.ids();
     disposables.add(
       new Autorun(context, (reader) => {
-        observedCounts.push(allNotes.read(reader).size);
+        observedCounts.push(stickies.readAllIds(reader).size);
       })
     );
 
@@ -335,7 +334,7 @@ describe('Store side effects & atomic transaction semantics (SE, AO)', () => {
   });
 
   it('[AO4] [AO5] [AO6] [AO7] [AO8] deduplicates after*, guards recursion depth, settles operationComplete, and attributes remote cascades to user', () => {
-    const stickies = store.table(StickyNote, {
+    const stickies = store.getTable(StickyNote, {
       isEqual: EqualityComparer.forEquatable(),
     });
     const id1 = stickies.createId('1');

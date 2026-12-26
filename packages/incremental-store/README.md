@@ -13,10 +13,12 @@ npm install @llvkagami/incremental-store
 - **Record contract**: `IRecord`, `RecordId`, `IdOf`, `RecordFromId`, `RecordClass`, `AnyRecord`, `isRecord`
 - **Reactive collections**: `AtomMap`, `AtomSet`, `CollectionDiff`, `IncrementalSetConstructor`, `intersectSets`, `diffSets`
 - **Store & transactions**: `Store`, `StoreTable`, `StoreTransaction`, `StoreChangeRecorder`, `HistoryEntry`
-- **Indexes, queries & caches**: `StoreIndex`, `StoreQuery`, `IndexMap`, `IndexDiff`, `IComputedCache`
+- **Indexes, queries & caches**: `StoreIndex`, `StoreCondition`, `StoreQuery`, `IndexMap`, `IndexDiff`, `IComputedCache`
 - **Record diffs & hooks**: `RecordsDiff`, `createEmptyRecordsDiff`, `isRecordsDiffEmpty`, `reverseRecordsDiff`, `squashRecordDiffs`, `squashRecordDiffsMutable`, `ChangeSource`, `StoreBefore*Handler`, `StoreAfter*Handler`, `StoreOperationCompleteHandler`
 
 Both immutable `class` instances and immutable plain objects implementing `IRecord` (`readonly id` and `readonly type`) can be stored directly without serialization schemas or wrapper envelopes. Detailed API contracts, transaction rollback rules, and examples are documented in the JSDoc comments shipped with the type declarations.
+
+Use `table.readRecords(condition, reader)` for an immediate selection. Pass `undefined` as the reader for an untracked snapshot. Use `table.createQuery(condition)` to share incremental results across reads. A query also accepts a function of the reader for changing filters.
 
 ## Example
 
@@ -61,14 +63,15 @@ class StickyNote implements IRecord<'sticky', RecordId<StickyNote>>, IEquatable<
 
 const context = new IncrementalContext();
 const store = new Store<StickyNote>(context);
-const stickies = store.table(StickyNote, {
+const stickies = store.getTable(StickyNote, {
   isEqual: EqualityComparer.forEquatable(),
 });
-const byColor = stickies.index((note) => note.getColor());
-const yellowNotes = stickies.records(() => byColor.eq('yellow'));
+const byColor = stickies.createIndex((note) => note.getColor());
+const yellow = byColor.equalTo('yellow');
+const yellowNotes = stickies.createQuery(yellow);
 
 const sub = new Autorun(context, (reader) => {
-  console.log(yellowNotes.read(reader).map((note) => note.getText()));
+  console.log(yellowNotes.readRecords(reader).map((note) => note.getText()));
 });
 
 const tx = store.beginTransaction();
@@ -78,6 +81,9 @@ try {
 } finally {
   tx.dispose();
 }
+
+const snapshot = stickies.readRecords(yellow, undefined);
+console.log(snapshot.length);
 
 sub.dispose();
 store.dispose();

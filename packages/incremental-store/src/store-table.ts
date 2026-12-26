@@ -18,12 +18,10 @@ import {
   squashRecordDiffsMutableByType,
   type RecordsDiff,
 } from './records-diff.js';
-import {
-  diffSets,
-  IncrementalSetConstructor,
-  type CollectionDiff,
-} from './set-utils.js';
-import { StoreIndex, StoreQuery, type IndexDiff, type IndexMap } from './store-query.js';
+import { IncrementalSetConstructor, type CollectionDiff } from './set-utils.js';
+import type { StoreCondition } from './store-condition.js';
+import { StoreIndex, type IndexDiff, type IndexMap } from './store-index.js';
+import { StoreQuery } from './store-query.js';
 import type {
   StoreAfterChangeHandler,
   StoreAfterCreateHandler,
@@ -106,13 +104,13 @@ export interface IComputedCache<TData, S extends AnyRecord> {
 }
 
 /**
- * Configuration options for {@link Store.table}.
+ * Configuration options for {@link Store.getTable}.
  */
 export interface StoreTableOptions<S extends AnyRecord> {
   /**
    * Optional record equality comparer used for records of type `S` across `Store.put`,
-   * `afterChange` deduplication, `RecordsDiff` squashing, and `StoreTable.records()` array
-   * stabilization. Defaults to {@link EqualityComparer.strict}.
+   * `afterChange` deduplication, `RecordsDiff` squashing and query result stabilization.
+   * Defaults to {@link EqualityComparer.strict}.
    */
   readonly isEqual?: EqualityComparer<S>;
 }
@@ -168,11 +166,26 @@ export interface IStoreTableHost<R extends AnyRecord> {
   ): IComputedCache<TData, S>;
 }
 
+/**
+ * The shared view of one record type in a {@link Store}. Obtain it with {@link Store.getTable}.
+ * Create indexes once and reuse them across conditions. For a repeated selection, retain a
+ * {@link StoreQuery} on the model or view. All reads take an explicit reader or `undefined`.
+ *
+ * @example
+ * ```ts
+ * const arrows = store.getTable(Arrow);
+ * const bySource = arrows.createIndex(arrow => arrow.getFromId());
+ * const byTarget = arrows.createIndex(arrow => arrow.getToId());
+ * const between = bySource.equalTo(a.id).and(byTarget.equalTo(b.id));
+ * const connections = arrows.readRecords(between, undefined);
+ * ```
+ */
 export class StoreTable<S extends AnyRecord> {
   private readonly _host: IStoreTableHost<any>;
   private readonly _type: S['type'];
   private _recordEquals: EqualityComparer<S>;
   private _hasCustomEquals: boolean;
+  private _allQuery: StoreQuery<S> | undefined;
   private _filteredHistory: ComputedValue<number, RecordsDiff<S>> | undefined;
 
   /**
@@ -207,6 +220,13 @@ export class StoreTable<S extends AnyRecord> {
    */
   public _areRecordsEqual(a: S, b: S): boolean {
     return this._recordEquals(a, b);
+  }
+
+  /**
+   * Returns the incremental context shared by the owning store and this table's indexes.
+   */
+  public getContext(): IncrementalContext {
+    return this._host.getContext();
   }
 
   /**
@@ -294,18 +314,18 @@ export class StoreTable<S extends AnyRecord> {
   }
 
   /**
-   * Creates an incremental secondary {@link StoreIndex} keyed by `extractor(record)`.
+   * Creates a new incremental secondary {@link StoreIndex} keyed by `extractor(record)`.
+   * Reuse it across reads. Each call produces an independent index local to this table.
    *
    * `extractor` may invoke public methods on immutable `class` records (reading private fields) or
    * access deeply nested properties on plain objects. Records where `extractor(record)` returns
    * `undefined` are excluded from the index.
    */
-  public index<TKey>(
+  public createIndex<TKey>(
     extractor: (record: S) => TKey | undefined,
     options?: StoreQueryOptions
   ): StoreIndex<S, Exclude<TKey, undefined>> {
     type TIndexedKey = Exclude<TKey, undefined>;
-    const context = this._host.getContext();
     const recordMap = this._host._records;
     const type = this._type;
     const typeHistory = this.history();
@@ -335,8 +355,7 @@ export class StoreTable<S extends AnyRecord> {
     const indexName = options?.name ?? `index:${type}:${extractor.name || 'anonymous'}`;
 
     return new StoreIndex<S, TIndexedKey>(
-      context,
-      type,
+      this,
       typedExtractor,
       (reader, prevValue) => {
         if (ComputedValue.isUninitialized(prevValue)) {
@@ -433,240 +452,120 @@ export class StoreTable<S extends AnyRecord> {
   }
 
   /**
-   * Returns a reactive {@link ComputedValue} holding the set of record IDs of type `S` matching
-   * `queryCreator(reader)` (or all record IDs of type `S` when `queryCreator` is omitted or returns
-   * `undefined` / `StoreQuery.all()`), together with {@link CollectionDiff} history.
-   */
-  public ids(
-    queryCreator?: (reader: IReader) => StoreQuery<S> | undefined,
-    options?: StoreQueryOptions
-  ): ComputedValue<ReadonlySet<IdOf<S>>, CollectionDiff<IdOf<S>>> {
-    const context = this._host.getContext();
-    const recordMap = this._host._records;
-    const type = this._type;
-    const typeHistory = this.history();
-    const baseName = options?.name ?? `ids:${type}`;
-
-    const cachedQuery =
-      queryCreator !== undefined
-        ? new ComputedValue<StoreQuery<S> | undefined>(
-            context,
-            (reader) => {
-              const q = queryCreator(reader);
-              q?._validateOwner(context, type);
-              return q;
-            },
-            {
-              name: `ids_query:${baseName}`,
-              isEqual: EqualityComparer.forNullable(
-                EqualityComparer.forEquatable<StoreQuery<S>>()
-              ),
-            }
-          )
-        : undefined;
-
-    const collectAllIdsOfType = (): Set<IdOf<S>> => {
-      const allIds = new Set<IdOf<S>>();
-      for (const record of recordMap.readValues(undefined)) {
-        if (record.type === type) {
-          allIds.add(record.id as IdOf<S>);
-        }
-      }
-      return allIds;
-    };
-
-    const buildFromScratch = (
-      reader: IReader,
-      query: StoreQuery<S> | undefined
-    ): Set<IdOf<S>> => {
-      typeHistory.read(reader);
-      if (query === undefined || query.isMatchAll()) {
-        return collectAllIdsOfType();
-      }
-      return query._execute();
-    };
-
-    const rebuildWithDiff = (
-      reader: IReader,
-      prevValue: ReadonlySet<IdOf<S>>,
-      query: StoreQuery<S> | undefined
-    ): ReadonlySet<IdOf<S>> | WithDiff<ReadonlySet<IdOf<S>>, CollectionDiff<IdOf<S>>> => {
-      const nextSet = buildFromScratch(reader, query);
-      const diff = diffSets(prevValue, nextSet);
-      if (diff !== undefined) {
-        return WithDiff.of<ReadonlySet<IdOf<S>>, CollectionDiff<IdOf<S>>>(nextSet, diff);
-      }
-      return prevValue;
-    };
-
-    return new ComputedValue<ReadonlySet<IdOf<S>>, CollectionDiff<IdOf<S>>>(
-      context,
-      (reader, prevValue) => {
-        const queryChanged = cachedQuery !== undefined && reader.hasChanged(cachedQuery);
-        const query = cachedQuery !== undefined ? cachedQuery.read(reader) : undefined;
-
-        if (ComputedValue.isUninitialized(prevValue)) {
-          return buildFromScratch(reader, query);
-        }
-
-        if (queryChanged) {
-          return rebuildWithDiff(reader, prevValue, query);
-        }
-
-        const historyDiffs = reader.readDiff(typeHistory);
-        if (historyDiffs === RESET_VALUE) {
-          return rebuildWithDiff(reader, prevValue, query);
-        }
-
-        const setConstructor = new IncrementalSetConstructor<IdOf<S>>(prevValue);
-        const matches = (record: S): boolean =>
-          query === undefined || query.isMatchAll() ? true : query.matches(record);
-
-        for (let i = 0; i < historyDiffs.length; i++) {
-          const changes = historyDiffs[i];
-
-          for (const rawId in changes.added) {
-            const added = changes.added[rawId as IdOf<S>];
-            if (added.type === type && matches(added)) {
-              setConstructor.add(added.id as IdOf<S>);
-            }
-          }
-
-          for (const rawId in changes.updated) {
-            const updated = changes.updated[rawId as IdOf<S>][1];
-            if (updated.type === type) {
-              if (matches(updated)) {
-                setConstructor.add(updated.id as IdOf<S>);
-              } else {
-                setConstructor.remove(updated.id as IdOf<S>);
-              }
-            }
-          }
-
-          for (const rawId in changes.removed) {
-            const removed = changes.removed[rawId as IdOf<S>];
-            if (removed.type === type) {
-              setConstructor.remove(removed.id as IdOf<S>);
-            }
-          }
-        }
-
-        const result = setConstructor.get();
-        if (result === undefined) {
-          return prevValue;
-        }
-        return WithDiff.of<ReadonlySet<IdOf<S>>, CollectionDiff<IdOf<S>>>(
-          result.value,
-          result.diff
-        );
-      },
-      {
-        name: `query:${baseName}`,
-        historyLength: 50,
-      }
-    );
-  }
-
-  /**
-   * Returns a reactive {@link ComputedValue} holding all records of type `S` matching
-   * `queryCreator(reader)` (or all records of type `S` when `queryCreator` is omitted).
+   * Creates a reusable query for a fixed condition or a reactive condition builder.
+   * A missing condition or a builder returning `undefined` selects the entire table.
+   * Every index must belong to this table. Fixed conditions are checked immediately and
+   * dynamic ones each time the builder runs. Keep the query to reuse its incremental state.
    *
-   * Subscribes to both the matching ID set and each matching record's slot so non-indexed field
-   * updates on matching records refresh the array, while shallow array equality retains the
-   * previous array reference when members are unchanged.
+   * @example
+   * ```ts
+   * const yellow = notes.createQuery(byColor.equalTo('yellow'));
+   * const selected = notes.createQuery(reader => byColor.equalTo(selectedColor.read(reader)));
+   * const first = selected.readFirstRecord(undefined);
+   * ```
    */
-  public records(
-    queryCreator?: (reader: IReader) => StoreQuery<S> | undefined,
+  public createQuery(
+    condition?: StoreCondition<S> | ((reader: IReader) => StoreCondition<S> | undefined),
     options?: StoreQueryOptions
-  ): ComputedValue<readonly S[]> {
-    const context = this._host.getContext();
-    const recordMap = this._host._records;
-    const baseName = options?.name ?? `records:${this._type}`;
-    const matchingIds = this.ids(queryCreator, { name: `ids:${baseName}` });
-
-    return new ComputedValue<readonly S[]>(
-      context,
-      (reader) => {
-        const idSet = matchingIds.read(reader);
-        if (idSet.size === 0) {
-          return EMPTY_ARRAY as readonly S[];
-        }
-        const out: S[] = [];
-        for (const id of idSet) {
-          const record = recordMap.read(id, reader);
-          if (record !== undefined) {
-            out.push(record as S);
-          }
-        }
-        return out;
-      },
-      {
-        name: baseName,
-        isEqual: EqualityComparer.forArray((a, b) => this._recordEquals(a, b)),
-      }
-    );
+  ): StoreQuery<S> {
+    return new StoreQuery(this, condition, options);
   }
 
   /**
-   * Returns a reactive {@link ComputedValue} holding the first record of type `S` matching
-   * `queryCreator(reader)`, or `undefined` when no record matches.
+   * Reads the cached set of all IDs in this table. A tracked read observes membership only.
+   * Treat the returned set as immutable.
    */
-  public record(
-    queryCreator?: (reader: IReader) => StoreQuery<S> | undefined,
-    options?: StoreQueryOptions
-  ): ComputedValue<S | undefined> {
-    const context = this._host.getContext();
-    const recordMap = this._host._records;
-    const baseName = options?.name ?? `record:${this._type}`;
-    const matchingIds = this.ids(queryCreator, { name: `ids:${baseName}` });
-
-    return new ComputedValue<S | undefined>(
-      context,
-      (reader) => {
-        for (const id of matchingIds.read(reader)) {
-          return recordMap.read(id, reader) as S | undefined;
-        }
-        return undefined;
-      },
-      {
-        name: baseName,
-      }
-    );
+  public readAllIds(reader: IReader | undefined): ReadonlySet<IdOf<S>> {
+    return this._getAllQuery().readIds(reader);
   }
 
   /**
-   * Executes a one-shot, untracked query against the store's current state without creating a
-   * {@link ComputedValue} or capturing dependencies.
-   *
-   * Returns the shared `EMPTY_ARRAY` when no records match.
+   * Reads the cached array of all records in this table. The table shares one lazy query
+   * across full-table reads. Pass `undefined` for an untracked snapshot.
    */
-  public exec(query?: StoreQuery<S>): readonly S[] {
-    const recordMap = this._host._records;
-    const type = this._type;
+  public readAllRecords(reader: IReader | undefined): readonly S[] {
+    return this._getAllQuery().readRecords(reader);
+  }
 
-    if (query === undefined || query.isMatchAll()) {
-      const all: S[] = [];
-      for (const record of recordMap.readValues(undefined)) {
-        if (record.type === type) {
-          all.push(record as S);
-        }
-      }
-      return all.length === 0 ? (EMPTY_ARRAY as readonly S[]) : all;
+  /**
+   * Evaluates a condition immediately. When supplied, `reader` tracks the indexes consulted
+   * during evaluation, including an empty bucket. Changes to other buckets can also invalidate
+   * this read. Use {@link createQuery} for a stable set with its own membership history.
+   */
+  public readIds(
+    condition: StoreCondition<S>,
+    reader: IReader | undefined
+  ): ReadonlySet<IdOf<S>> {
+    if (condition.isMatchAll()) {
+      return this.readAllIds(reader);
     }
+    condition._validateOwner(this);
+    return condition._execute(reader);
+  }
 
-    query._validateOwner(this._host.getContext(), type);
-    const matchedIds = query._execute();
-    if (matchedIds.size === 0) {
+  /**
+   * Reads the matching records immediately without constructing a per-condition query.
+   * The reader observes both the indexes and the matching records, including changes to
+   * non-indexed fields. Pass `undefined` to read without subscribing.
+   *
+   * @example
+   * ```ts
+   * const outgoing = arrows.readRecords(bySource.equalTo(note.id), reader);
+   * ```
+   */
+  public readRecords(condition: StoreCondition<S>, reader: IReader | undefined): readonly S[] {
+    if (condition.isMatchAll()) {
+      return this.readAllRecords(reader);
+    }
+    return this._readRecordsByIds(this.readIds(condition, reader), reader);
+  }
+
+  /**
+   * Reads the first match in ID iteration order or `undefined`, without loading other matching
+   * records. No sort order is guaranteed.
+   */
+  public readFirstRecord(condition: StoreCondition<S>, reader: IReader | undefined): S | undefined {
+    if (condition.isMatchAll()) {
+      return this._getAllQuery().readFirstRecord(reader);
+    }
+    return this._readFirstRecordByIds(this.readIds(condition, reader), reader);
+  }
+
+  /** @internal */
+  public _collectAllIds(): Set<IdOf<S>> {
+    const allIds = new Set<IdOf<S>>();
+    for (const record of this._host._records.readValues(undefined)) {
+      if (record.type === this._type) {
+        allIds.add(record.id as IdOf<S>);
+      }
+    }
+    return allIds;
+  }
+
+  /** @internal */
+  public _readRecordsByIds(ids: ReadonlySet<IdOf<S>>, reader: IReader | undefined): readonly S[] {
+    if (ids.size === 0) {
       return EMPTY_ARRAY as readonly S[];
     }
-    const results: S[] = [];
-    for (const id of matchedIds) {
-      const record = recordMap.read(id, undefined);
-      if (record !== undefined && record.type === type) {
-        results.push(record as S);
+    const records: S[] = [];
+    for (const id of ids) {
+      const record = this._host._records.read(id, reader);
+      if (record !== undefined && record.type === this._type) {
+        records.push(record as S);
       }
     }
-    return results.length === 0 ? (EMPTY_ARRAY as readonly S[]) : results;
+    return records.length === 0 ? (EMPTY_ARRAY as readonly S[]) : records;
+  }
+
+  /** @internal */
+  public _readFirstRecordByIds(
+    ids: ReadonlySet<IdOf<S>>,
+    reader: IReader | undefined
+  ): S | undefined {
+    for (const id of ids) {
+      return this._host._records.read(id, reader) as S | undefined;
+    }
+    return undefined;
   }
 
   /**
@@ -736,5 +635,10 @@ export class StoreTable<S extends AnyRecord> {
     ) => IIncrementalValue<TData>
   ): IComputedCache<TData, S> {
     return this._host.createCache<TData, S>(create, this._type);
+  }
+
+  private _getAllQuery(): StoreQuery<S> {
+    this._allQuery ??= this.createQuery();
+    return this._allQuery;
   }
 }

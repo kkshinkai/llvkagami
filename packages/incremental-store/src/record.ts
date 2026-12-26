@@ -26,7 +26,7 @@ export type RecordId<R extends IRecord<string, any> = IRecord<string, any>> = st
  *
  * By default, `Store.put`, `RecordsDiff` squashing, and `afterChange` deduplicate records by strict
  * reference identity (`EqualityComparer.strict`). Register a per-table `EqualityComparer<S>` via
- * `store.table(RecordClass, { isEqual: EqualityComparer.forEquatable() })` to enable value-based
+ * `store.getTable(RecordClass, { isEqual: EqualityComparer.forEquatable() })` to enable value-based
  * deduplication across distinct instances of that record type.
  *
  * @example
@@ -79,7 +79,7 @@ export type RecordFromId<K extends RecordId<any>> = K extends RecordId<infer R> 
  * Constructor signature for an immutable record class carrying a `static readonly type`
  * discriminator matching `R['type']`.
  *
- * Passing a `RecordClass<S>` to `store.table(StickyNote)` or `Store.createId(StickyNote)` binds the
+ * Passing a `RecordClass<S>` to `store.getTable(StickyNote)` or `Store.createId(StickyNote)` binds the
  * table view or primary-key helper without repeating string literals at call sites.
  */
 export type RecordClass<R extends AnyRecord> = (abstract new (...args: any[]) => R) & {

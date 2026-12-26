@@ -25,8 +25,10 @@ export {
   intersectSets,
 } from './set-utils.js';
 export type { CollectionDiff, IncrementalSetResult } from './set-utils.js';
-export { StoreIndex, StoreQuery } from './store-query.js';
-export type { IndexDiff, IndexMap } from './store-query.js';
+export { StoreCondition } from './store-condition.js';
+export { StoreIndex } from './store-index.js';
+export type { IndexDiff, IndexMap } from './store-index.js';
+export { StoreQuery } from './store-query.js';
 export type {
   ChangeSource,
   StoreAfterChangeHandler,

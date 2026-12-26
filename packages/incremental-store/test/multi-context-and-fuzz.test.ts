@@ -106,15 +106,15 @@ describe('Multi-IncrementalContext isolation', () => {
       const storeA = disposables.add(new Store<LibraryRecord>(ctxA));
       const storeB = disposables.add(new Store<LibraryRecord>(ctxB));
 
-      const authorsA = storeA.table(Author);
-      const booksA = storeA.table(Book);
-      const authorsB = storeB.table(Author);
+      const authorsA = storeA.getTable(Author);
+      const booksA = storeA.getTable(Book);
+      const authorsB = storeB.getTable(Author);
 
       const aId = authorsA.createId('1');
       storeA.put([new Author(aId, 'Le Guin', 40)]);
       storeB.put([new Author(aId, 'Asimov', 50)]);
 
-      const indexA = authorsA.index((a) => a.getName());
+      const indexA = authorsA.createIndex((a) => a.getName());
       const cacheA = authorsA.createComputedCache('upper', (a) => a.getName().toUpperCase());
 
       // Untracked `read(..., undefined)` works freely across contexts
@@ -153,16 +153,18 @@ describe('Multi-IncrementalContext isolation', () => {
         new ComputedValue(ctxB, (reader) => cacheA.read(aId, reader)).read(undefined)
       ).toThrow('IncrementalContext');
 
-      // Using `indexA` (from `storeA`) inside `authorsB.exec(...)` or `authorsB.ids(...)` throws!
-      expect(() => authorsB.exec(indexA.eq('Le Guin'))).toThrow('different IncrementalContext');
-      expect(() => authorsB.ids(() => indexA.eq('Le Guin')).read(undefined)).toThrow(
+      // Both immediate and maintained queries reject foreign indexes.
+      expect(() => authorsB.readRecords(indexA.equalTo('Le Guin'), undefined)).toThrow(
         'different IncrementalContext'
       );
+      expect(() =>
+        authorsB.createQuery(() => indexA.equalTo('Le Guin')).readIds(undefined)
+      ).toThrow('different IncrementalContext');
 
-      // Using an Author index in a Book table query (even if cast via `any`) throws!
-      expect(() => booksA.exec(indexA.eq('Le Guin') as any)).toThrow(
-        'cannot use StoreIndex for record type "author"'
-      );
+      expect(() =>
+        // @ts-expect-error The table also rejects conditions of another record type at runtime.
+        booksA.readRecords(indexA.equalTo('Le Guin'), undefined)
+      ).toThrow('cannot use StoreIndex for record type "author"');
 
       // Aborting a transaction on `storeA` never affects `storeB`
       const txA = storeA.beginTransaction();
@@ -271,16 +273,16 @@ function runFuzzSeed(seed: number, includeRollbacks: boolean): void {
   const context = new IncrementalContext();
   const store = new Store<LibraryRecord>(context);
   try {
-    const authors = store.table(Author, {
+    const authors = store.getTable(Author, {
       isEqual: EqualityComparer.forEquatable(),
     });
-    const books = store.table(Book, {
+    const books = store.getTable(Book, {
       isEqual: EqualityComparer.forEquatable(),
     });
 
-    const authorNameIndex = authors.index((a) => a.getName());
-    const bookAuthorIdIndex = books.index((b) => b.getAuthorId());
-    const bookTitleIndex = books.index((b) => b.getTitle());
+    const authorNameIndex = authors.createIndex((a) => a.getName());
+    const bookAuthorIdIndex = books.createIndex((b) => b.getAuthorId());
+    const bookTitleIndex = books.createIndex((b) => b.getTitle());
 
     // Referential integrity cascade: deleting an author removes their books
     authors.onBeforeDelete((author) => {
@@ -301,14 +303,14 @@ function runFuzzSeed(seed: number, includeRollbacks: boolean): void {
     const bookTitleParam = new WritableValue<string>(context, pickBookTitle());
     const authorNameParam = new WritableValue<string>(context, pickAuthorName());
 
-    const booksByAuthorQuery = books.records((reader) =>
-      bookAuthorIdIndex.eq(authorIdParam.read(reader))
+    const booksByAuthorQuery = books.createQuery((reader) =>
+      bookAuthorIdIndex.equalTo(authorIdParam.read(reader))
     );
-    const booksByTitleQuery = books.records((reader) =>
-      bookTitleIndex.eq(bookTitleParam.read(reader))
+    const booksByTitleQuery = books.createQuery((reader) =>
+      bookTitleIndex.equalTo(bookTitleParam.read(reader))
     );
-    const authorIdsNotNameQuery = authors.ids((reader) =>
-      authorNameIndex.neq(authorNameParam.read(reader))
+    const authorIdsNotNameQuery = authors.createQuery((reader) =>
+      authorNameIndex.notEqualTo(authorNameParam.read(reader))
     );
 
     const accumulatedAuthorNameDiffs: IndexDiff<Author, string>[] = [];
@@ -323,10 +325,10 @@ function runFuzzSeed(seed: number, includeRollbacks: boolean): void {
     const checker = new Reaction(context, (reader) => {
       const d1 = reader.readDiff(authorNameIndex);
       const d2 = reader.readDiff(bookAuthorIdIndex);
-      const d3 = reader.readDiff(authorIdsNotNameQuery);
-      latestBooksByAuthor = booksByAuthorQuery.read(reader);
-      latestBooksByTitle = booksByTitleQuery.read(reader);
-      latestAuthorIdsNotName = authorIdsNotNameQuery.read(reader);
+      const d3 = reader.readDiff(authorIdsNotNameQuery.getIdHistory());
+      latestBooksByAuthor = booksByAuthorQuery.readRecords(reader);
+      latestBooksByTitle = booksByTitleQuery.readRecords(reader);
+      latestAuthorIdsNotName = authorIdsNotNameQuery.readIds(reader);
 
       if (!includeRollbacks) {
         if (d1 === RESET_VALUE || d2 === RESET_VALUE || d3 === RESET_VALUE) {
@@ -439,8 +441,8 @@ function runFuzzSeed(seed: number, includeRollbacks: boolean): void {
           if (rand() < 0.5) {
             // Read mid-transaction before rolling back to exercise QH4!
             authorNameIndex.read(undefined);
-            booksByAuthorQuery.read(undefined);
-            authorIdsNotNameQuery.read(undefined);
+            booksByAuthorQuery.readRecords(undefined);
+            authorIdsNotNameQuery.readIds(undefined);
           }
           if (rand() < 0.6) {
             tx.abort();
@@ -457,8 +459,8 @@ function runFuzzSeed(seed: number, includeRollbacks: boolean): void {
       if (rand() > 0.5) {
         checker.execute();
 
-        const freshAuthorNameIdx = authors.index((a) => a.getName()).read(undefined);
-        const freshBookAuthorIdx = books.index((b) => b.getAuthorId()).read(undefined);
+        const freshAuthorNameIdx = authors.createIndex((a) => a.getName()).read(undefined);
+        const freshBookAuthorIdx = books.createIndex((b) => b.getAuthorId()).read(undefined);
 
         expect(authorNameIndex.read(undefined)).toEqual(freshAuthorNameIdx);
         expect(bookAuthorIdIndex.read(undefined)).toEqual(freshBookAuthorIdx);
@@ -483,9 +485,10 @@ function runFuzzSeed(seed: number, includeRollbacks: boolean): void {
           )
           .sort(bookIdSort);
         expect([...latestBooksByAuthor].sort(bookIdSort)).toEqual(expectedBooksByAuthor);
-        expect(
-          [...books.exec(bookAuthorIdIndex.eq(authorIdParam.read(undefined)))].sort(bookIdSort)
-        ).toEqual(expectedBooksByAuthor);
+        const byAuthor = bookAuthorIdIndex.equalTo(authorIdParam.read(undefined));
+        expect([...books.readRecords(byAuthor, undefined)].sort(bookIdSort)).toEqual(
+          expectedBooksByAuthor
+        );
 
         const expectedBooksByTitle = store
           .readAllRecords(undefined)

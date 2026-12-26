@@ -54,7 +54,7 @@ describe('Store history, onDidChange, and StoreChangeRecorder (H)', () => {
 
   it('[H1] [H3] [H4] getHistory tracks revisions and default onDidChange flushes synchronously on commit', () => {
     const store = disposables.add(new Store<StickyNote>(context));
-    const stickies = store.table(StickyNote);
+    const stickies = store.getTable(StickyNote);
     const id1 = stickies.createId('1');
     const id2 = stickies.createId('2');
 
@@ -110,7 +110,7 @@ describe('Store history, onDidChange, and StoreChangeRecorder (H)', () => {
     const store = disposables.add(
       new Store<StickyNote>(context, { historyScheduler: scheduler })
     );
-    const stickies = store.table(StickyNote);
+    const stickies = store.getTable(StickyNote);
 
     const n1 = new StickyNote(stickies.createId('1'), 'N1');
     const n2 = new StickyNote(stickies.createId('2'), 'N2');
@@ -187,7 +187,7 @@ describe('Store history, onDidChange, and StoreChangeRecorder (H)', () => {
 
   it('[H7] [H9] [H11] beginChangeRecorder, applyDiff + reverseRecordsDiff undo/redo, and rollback exclusion', () => {
     const store = disposables.add(new Store<StickyNote>(context));
-    const stickies = store.table(StickyNote);
+    const stickies = store.getTable(StickyNote);
     const id1 = stickies.createId('1');
     const id2 = stickies.createId('2');
     const idDropped = stickies.createId('dropped');
@@ -245,7 +245,7 @@ describe('Store history, onDidChange, and StoreChangeRecorder (H)', () => {
 
   it('[H13] [H14] isolates throwing listeners and preserves ordering when a listener writes and disposes itself mid-flush', () => {
     const store = disposables.add(new Store<StickyNote>(context));
-    const stickies = store.table(StickyNote);
+    const stickies = store.getTable(StickyNote);
 
     const secondReceived = vi.fn();
     const badSub = store.onDidChange(() => {
